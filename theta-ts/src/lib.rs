@@ -1,34 +1,59 @@
-//! TypeScript/WASM bridge for the Theta actor framework.
-//!
-//! Provides initialization functions and re-exports for using Theta actors
-//! from JavaScript/TypeScript via wasm-bindgen.
+//! Theta runtime initialization and binding re-exports for wasm-bindgen.
 use std::sync::OnceLock;
 
-use theta::prelude::*;
+#[cfg(feature = "remote")]
+use iroh::{Endpoint, endpoint::presets::N0};
+use theta::context::RootContext;
 /// Re-export from theta — these traits are defined in `theta::ts`.
 pub use theta::ts::{TsActor, TsActorRef};
-use wasm_bindgen::prelude::*;
+#[cfg(feature = "remote")]
+use wasm_bindgen::JsError;
+use wasm_bindgen::prelude::wasm_bindgen;
+
+#[cfg(doctest)]
+mod prelude_absence;
 
 static ROOT_CTX: OnceLock<RootContext> = OnceLock::new();
 
 /// Prelude re-exports for use by generated WASM bindings.
+///
+/// # Features
+///
+/// Optional exports follow the resolved features of `theta`.
 pub mod prelude {
+    pub use ::wasm_bindgen::{
+        self,
+        prelude::{
+            __wasm_bindgen_class_marker, Closure, JsCast, JsError, JsValue, ScopedClosure,
+            UnwrapThrowExt, Upcast, wasm_bindgen,
+        },
+    };
     pub use futures;
     pub use js_sys;
     pub use serde;
     pub use serde_wasm_bindgen;
-    pub use theta::prelude::*;
+    pub use theta::prelude::{
+        Actor, ActorArgs, ActorId, ActorRef, Context, ExitCode, ForwardChain, Ident, Message, Nil,
+        RootContext, Signal, Status, TsActor, TsActorRef, Update, UpdateRx, UpdateTx, WeakActorRef,
+        actor, monitor_local, monitor_local_hdl, monitor_local_id,
+    };
     pub use theta_flume;
-    pub use wasm_bindgen;
-    pub use wasm_bindgen::prelude::*;
     pub use wasm_bindgen_futures;
 
     pub use crate::root_ctx;
+
+    theta::__theta_if_remote! {
+        pub use theta::prelude::{RemoteError, Tag, monitor};
+    }
+
+    theta::__theta_if_persistence! {
+        pub use theta::prelude::{
+            PersistentActor, PersistentContextExt, PersistentSpawnExt, PersistentStorage,
+        };
+    }
 }
 
-/// Initialize the Theta actor system (local-only mode).
-///
-/// Must be called once before spawning any actors from JS.
+/// Initialize the local-only runtime before spawning actors from JS.
 ///
 /// # Panics
 ///
@@ -42,30 +67,27 @@ pub fn init_theta_local() {
         .expect("Theta runtime already initialized");
 }
 
-/// Initialize the Theta actor system with iroh networking (remote mode).
-///
-/// Creates an iroh endpoint and initializes the root context.
-/// Returns the public key string for this peer.
+/// Initialize the runtime with iroh and return the endpoint's public key.
 ///
 /// # Errors
 ///
-/// Returns `JsError` if the iroh endpoint fails to bind.
+/// Returns `JsError` if the endpoint cannot bind or was already initialized.
 #[cfg(feature = "remote")]
 #[wasm_bindgen(js_name = "initThetaRemote")]
 pub async fn init_theta_remote() -> Result<String, JsError> {
-    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+    let endpoint = Endpoint::builder(N0)
         .alpns(vec![b"theta".to_vec()])
         .bind()
         .await
         .map_err(|e| JsError::new(&format!("endpoint bind failed: {e}")))?;
     let ctx = RootContext::init(endpoint);
-    let public_key = ctx.public_key().to_string();
+    let pub_key = ctx.public_key().to_string();
 
     ROOT_CTX
         .set(ctx)
         .map_err(|_| JsError::new("Theta runtime already initialized"))?;
 
-    Ok(public_key)
+    Ok(pub_key)
 }
 
 /// Get the public key of this peer. Only available after `initThetaRemote`.

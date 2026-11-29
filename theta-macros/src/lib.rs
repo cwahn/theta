@@ -1,10 +1,10 @@
-//! Procedural macros for the Theta actor framework.
-//!
-//! This crate provides the `#[actor]` attribute macro and `ActorArgs` derive macro
-//! that simplify actor implementation by generating the necessary boilerplate code.
+//! Procedural macros for defining Theta actors and deriving their arguments.
 use proc_macro::TokenStream;
 
 mod actor;
+mod actor_protocols;
+#[cfg(feature = "persistence")]
+mod persistent_actor;
 #[cfg(feature = "ts")]
 mod ts;
 #[cfg(feature = "ts")]
@@ -12,17 +12,11 @@ mod ts_type;
 
 /// Attribute macro for implementing actors with automatic message handling.
 ///
-/// This macro generates the necessary boilerplate for actor implementation,
-/// including message enum generation, message processing, and remote communication
-/// support when enabled.
-///
 /// # Default Implementations
 ///
 /// The macro automatically provides default implementations for:
-/// - `type View = Nil;` - No state updateing by default
-/// - `const _: () = {};` - Empty message handler block
-///
-/// You only need to specify these if you want custom behavior.
+/// - `type View = Nil;` unless a custom view is specified.
+/// - `const _: () = {};` unless custom message handlers are specified.
 ///
 /// # Usage
 ///
@@ -60,18 +54,14 @@ mod ts_type;
 ///
 /// # Arguments
 ///
-/// * `uuid` - A UUID string literal that uniquely identifies this actor type for remote
-///   communication. Must be a valid UUID format (e.g., "12345678-1234-5678-9abc-123456789abc").
-///   This UUID should be generated once and remain constant for the lifetime of the actor type.
+/// * `uuid` uniquely identifies this actor type for remote communication.
+///   - For a string literal, use UUID format as shown above.
+///   - Generate the UUID once and keep it stable for the actor type.
 ///
 /// ## Optional Parameters
-/// * `snapshot` - Enables persistence support. When specified, automatically implements
-///   `PersistentActor` trait for the actor type with default configuration:
-///   - `Snapshot = T` (the actor type itself)
-///   - `RuntimeArgs = ()` (no runtime arguments)
-///   - `ActorArgs = T` (same as snapshot type)
-///
-///   Can be used as `snapshot` (defaults to `Self`) or `snapshot = CustomType` for custom snapshot types.
+/// * `no_http` and `no_mcp` opt out of the corresponding protocol metadata.
+/// * `#[actor_http(skip)]` and `#[actor_mcp(skip)]` exclude a handler.
+///   - Use `export` to opt back in to an enabled surface.
 ///
 /// # Return
 ///
@@ -80,7 +70,6 @@ mod ts_type;
 /// * Message enum type containing all handled message variants
 /// * `ProcessMessage` trait implementation for message routing
 /// * Remote communication support with serialization/deserialization
-/// * Optional `PersistentActor` implementation when `snapshot` parameter is used
 ///
 /// # Errors
 ///
@@ -88,29 +77,35 @@ mod ts_type;
 /// * UUID string is not a valid UUID format
 /// * Actor implementation is malformed or missing required elements
 /// * Message handler closures have invalid signatures
-/// * Snapshot type (when specified) does not implement required traits
 ///
 /// # Notes
 ///
-/// * All message types used in handlers must implement `Serialize + Deserialize`
+/// * Handler message types must implement `Serialize + Deserialize`.
 /// * Actor state type must implement `Clone + Debug`
-/// * Message handlers are defined as async closures within `const _: () = {};` blocks
+/// * Define handlers as async closures in `const _: () = {};` blocks.
 #[proc_macro_attribute]
-pub fn actor(args: TokenStream, input: TokenStream) -> TokenStream {
-    actor::actor_impl(args, input)
+pub fn actor(args: TokenStream, src: TokenStream) -> TokenStream {
+    actor::actor_impl(args, src)
+}
+
+/// Implement snapshot-based persistence, using the snapshot as actor arguments.
+///
+/// # Defaults
+///
+/// - Use `#[theta(snapshot = SnapshotType)]` to override `Self`.
+/// - Runtime arguments are `()`; implement the trait manually to use others.
+#[cfg(feature = "persistence")]
+#[proc_macro_derive(PersistentActor, attributes(theta))]
+pub fn derive_persistent_actor(src: TokenStream) -> TokenStream {
+    persistent_actor::derive(src)
 }
 
 /// Derive macro for actor argument types with automatic trait implementations.
 ///
-/// This macro implements necessary traits for actor initialization arguments,
-/// including `Clone` and automatic `From<&Self>` conversion for convenient
-/// actor spawning patterns.
-///
 /// # Usage
 ///
 /// ## Auto-args pattern (recommended)
-/// When using the auto-args pattern with `ctx.spawn_auto`, the macro enables
-/// convenient spawning without explicit conversion:
+/// The derived traits let you spawn an actor without explicit conversion.
 /// ```no_run
 /// use theta::prelude::*;
 ///
@@ -154,15 +149,13 @@ pub fn actor(args: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// # Arguments
 ///
-/// The derive macro is applied to struct types that serve as actor initialization arguments.
-/// The struct must contain all fields necessary for actor initialization.
+/// Apply this derive to a struct with all fields needed for initialization.
 ///
 /// # Return
 ///
 /// Automatically generates implementations for:
-/// * `Clone` trait - Required for all actor argument types to enable multiple spawning
-/// * `From<&Self> for Self` trait - Enables convenient reference-to-owned conversion
-///   for the auto-args spawning pattern used with `ctx.spawn_auto()`
+/// * `Clone` lets the same arguments be used to spawn multiple actors.
+/// * `From<&Self> for Self` converts borrowed arguments to owned arguments.
 ///
 /// # Errors
 ///
@@ -176,34 +169,34 @@ pub fn actor(args: TokenStream, input: TokenStream) -> TokenStream {
 /// * This derive macro is specifically designed for actor argument structs
 /// * Works seamlessly with the `#[actor]` attribute macro
 /// * Enables both direct instantiation and auto-args spawning patterns
-/// * All fields in the struct must be cloneable for the generated `Clone` implementation
+/// * All fields must be cloneable for the generated `Clone` implementation.
 ///
 /// # Generated Implementations
 ///
 /// The macro automatically generates:
 /// - `Clone` trait (required for all actor args)
-/// - `From<&Self> for Self` - Enables reference-to-owned conversion for spawning
+/// - `From<&Self> for Self` converts borrowed arguments for spawning.
 #[proc_macro_derive(ActorArgs)]
-pub fn derive_actor_args(input: TokenStream) -> TokenStream {
-    actor::derive_actor_args_impl(input)
+pub fn derive_actor_args(src: TokenStream) -> TokenStream {
+    actor::derive_actor_args_impl(src)
 }
 
-/// Derive macro that generates typed TypeScript interface definitions for structs.
+/// Derive TypeScript interfaces for structs.
 ///
-/// Emits a `wasm_bindgen(typescript_custom_section)` containing
-/// `export interface StructName { field: tsType; ... }`.
+/// # Output
 ///
-/// Only active when the `ts` feature is enabled; generates nothing otherwise.
+/// - Emits `export interface StructName { field: tsType; ... }`.
+/// - Emits nothing without the `ts` feature.
 #[proc_macro_derive(TsType)]
-pub fn derive_ts_type(input: TokenStream) -> TokenStream {
+pub fn derive_ts_type(src: TokenStream) -> TokenStream {
     #[cfg(feature = "ts")]
     {
-        ts_type::derive_ts_type_impl(input)
+        ts_type::derive_ts_type_impl(src)
     }
 
     #[cfg(not(feature = "ts"))]
     {
-        let _ = input;
+        let _ = src;
 
         TokenStream::new()
     }

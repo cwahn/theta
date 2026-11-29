@@ -1,7 +1,6 @@
 use futures::channel::oneshot::Canceled;
 use iroh::PublicKey;
 use thiserror::Error;
-use uuid::Uuid;
 
 use crate::{
     base::{BindingError, Ident, MonitorError, parse_ident},
@@ -9,12 +8,9 @@ use crate::{
     remote::network::NetworkError,
 };
 
-/// Unique identifier for actor implementation types in remote communication.
-pub type ActorTypeId = Uuid;
-/// Message type identifier for remote serialization.
+pub type ActorTypeId = uuid::Uuid;
 pub type Tag = u32;
 
-/// Errors that can occur during remote actor operations.
 #[derive(Debug, Clone, Error)]
 pub enum RemoteError {
     #[error(transparent)]
@@ -35,27 +31,32 @@ pub enum RemoteError {
     Timeout,
 }
 
-impl From<compat::Elapsed> for RemoteError {
-    fn from(_: compat::Elapsed) -> Self {
-        Self::Timeout
-    }
-}
-
-/// Parse IROH URL into identifier and public key components.
-///
-/// Supports both UUID and string identifiers in the format:
-/// `iroh://{ident}@{public_key}`
 pub(crate) fn parse_url(addr: &url::Url) -> Result<(Ident, PublicKey), RemoteError> {
+    if addr.scheme() != "iroh"
+        || addr.username().is_empty()
+        || addr.password().is_some()
+        || addr.port().is_some()
+        || addr.query().is_some()
+        || addr.fragment().is_some()
+        || !addr.path().is_empty()
+    {
+        return Err(RemoteError::InvalidAddress);
+    }
+
     let ident = parse_ident(addr.username())?;
-    let public_key = addr
+    let pubkey = addr
         .host_str()
         .ok_or(RemoteError::InvalidAddress)?
         .parse::<PublicKey>()
         .map_err(|_| RemoteError::InvalidAddress)?;
 
-    debug_assert!(addr.path_segments().is_none());
+    Ok((ident, pubkey))
+}
 
-    Ok((ident, public_key))
+impl From<compat::Elapsed> for RemoteError {
+    fn from(_: compat::Elapsed) -> Self {
+        Self::Timeout
+    }
 }
 
 #[cfg(test)]
@@ -102,5 +103,24 @@ mod tests {
         };
 
         assert_eq!(&ident, &expected);
+    }
+
+    #[test]
+    fn rejects_invalid_url_shapes() {
+        let host = "a0f71647936e25b8403433b31deb3a374d175b282baf9803a7715b138f9e6f65";
+
+        for raw in [
+            format!("https://foo@{host}"),
+            format!("iroh://@{host}"),
+            format!("iroh://foo:bar@{host}"),
+            format!("iroh://foo@{host}:42"),
+            format!("iroh://foo@{host}/path"),
+            format!("iroh://foo@{host}?query"),
+            format!("iroh://foo@{host}#fragment"),
+        ] {
+            let url = Url::parse(&raw).unwrap();
+
+            assert!(parse_url(&url).is_err(), "accepted invalid URL: {raw}");
+        }
     }
 }

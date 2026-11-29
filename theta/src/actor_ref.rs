@@ -1,109 +1,3 @@
-//! Actor reference types for communication with actors.
-//!
-//! This module provides the core communication primitives for the actor system.
-//! Actor references enable type-safe, asynchronous communication between actors
-//! using message passing patterns.
-//!
-//! # Core Types
-//!
-//! - [`ActorRef<A>`] - Strong reference for sending messages to actors
-//! - [`WeakActorRef<A>`] - Weak reference that won't keep actors alive
-//! - [`ActorHdl`] - Handle for sending control signals to actors
-//! - [`MsgRequest`] - Builder for request-response messaging with timeouts
-//!
-//! # Communication Patterns
-//!
-//! ## Fire-and-forget (Tell)
-//! Send a message without waiting for a response:
-//! ```
-//! # use theta::prelude::*;
-//! # use serde::{Serialize, Deserialize};
-//! # #[derive(Debug, Clone, ActorArgs)]
-//! # struct MyActor;
-//! # #[derive(Debug, Clone, Serialize, Deserialize)]
-//! # struct MyMessage(i32);
-//! # #[actor("12345678-1234-5678-9abc-123456789abc")]
-//! # impl Actor for MyActor {
-//! #     const _: () = {
-//! #         async |MyMessage(_): MyMessage| {};
-//! #     };
-//! # }
-//! # fn example(actor: ActorRef<MyActor>) -> Result<(), Box<dyn std::error::Error>> {
-//! actor.tell(MyMessage(42))?;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! ## Request-response patterns
-//! Send a message and wait for a response:
-//! ```
-//! # use theta::prelude::*;
-//! # use serde::{Serialize, Deserialize};
-//! # #[derive(Debug, Clone, ActorArgs)]
-//! # struct MyActor;
-//! # #[derive(Debug, Clone, Serialize, Deserialize)]
-//! # struct MyMessage(i32);
-//! # #[actor("12345678-1234-5678-9abc-123456789abc")]
-//! # impl Actor for MyActor {
-//! #     const _: () = {
-//! #         async |MyMessage(_): MyMessage| -> i32 { 0 };
-//! #     };
-//! # }
-//! # async fn example(actor: ActorRef<MyActor>) -> Result<(), Box<dyn std::error::Error>> {
-//! // Basic request-response
-//! let response = actor.ask(MyMessage(42)).await?;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! ## Forwarding pattern
-//! Forward messages between actors, chaining responses back to the original sender:
-//! ```
-//! # use theta::prelude::*;
-//! # use serde::{Serialize, Deserialize};
-//! # #[derive(Debug, Clone, ActorArgs)]
-//! # struct Gateway;
-//! # #[derive(Debug, Clone, ActorArgs)]
-//! # struct Calculator;
-//! # #[derive(Debug, Clone, Serialize, Deserialize)]
-//! # struct Calculate(i32, i32);
-//! # #[derive(Debug, Clone, Serialize, Deserialize)]
-//! # struct Return(i32);
-//! # #[actor("12345678-1234-5678-9abc-123456789abc")]
-//! # impl Actor for Gateway {
-//! #     const _: () = {
-//! #         async |msg: Calculate| -> Return {
-//! #             // Gateway forwards calculation to Calculator
-//! #             // Response goes directly back to original sender
-//! #             Return(0) // This won't actually be used due to forwarding
-//! #         };
-//! #     };
-//! # }
-//! # #[actor("12345678-1234-5678-9abd-123456789abc")]
-//! # impl Actor for Calculator {
-//! #     const _: () = {
-//! #         async |Calculate(a, b): Calculate| -> Return {
-//! #             Return(a + b)
-//! #         };
-//! #         async |Return(val): Return| -> i32 {
-//! #             val
-//! #         };
-//! #     };
-//! # }
-//! # fn example(gateway: ActorRef<Gateway>, calculator: ActorRef<Calculator>) -> anyhow::Result<()> {
-//! // Gateway forwards Calculate message to Calculator
-//! // Calculator's Return response goes back to original sender
-//! gateway.forward(Calculate(5, 3), calculator)?;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! # Memory Management
-//!
-//! - `ActorRef` keeps the actor alive (strong reference)
-//! - `WeakActorRef` allows optional references without preventing cleanup
-//! - Use `actor.downgrade()` to convert to weak reference
-//! - Use `weak_actor.upgrade()` to try converting back to strong reference
 use std::{
     any::{Any, type_name},
     fmt::{Debug, Display},
@@ -115,31 +9,21 @@ use std::{
     time::Duration,
 };
 
+#[cfg(wasm_browser)]
+use futures::future::LocalBoxFuture;
 use futures::{
     channel::oneshot::{self, Canceled},
     future::BoxFuture,
 };
+#[cfg(feature = "remote")]
+use serde::Deserialize;
 use theta_flume::SendError;
 use thiserror::Error;
-use tracing::{error, warn};
-
 #[cfg(all(feature = "monitor", feature = "remote"))]
-use crate::monitor::monitor_remote_id;
-use crate::{
-    actor::{Actor, ActorId},
-    base::{BindingError, Hex, Ident, parse_ident},
-    compat,
-    context::BINDINGS,
-    message::{
-        Continuation, Escalation, InternalSignal, Message, MsgPack, MsgTx, RawSignal, SigTx,
-        WeakMsgTx, WeakSigTx,
-    },
-    monitor::monitor_local_id,
-};
-#[cfg(feature = "monitor")]
-use crate::{
-    base::MonitorError,
-    monitor::{AnyUpdateTx, UpdateTx},
+use {
+    crate::monitor::{Update, monitor_remote_id},
+    theta_flume::unbounded_anonymous,
+    tracing::level_filters::STATIC_MAX_LEVEL,
 };
 #[cfg(feature = "remote")]
 use {
@@ -148,75 +32,62 @@ use {
         remote::{
             base::{ActorTypeId, Tag, parse_url},
             network::{RecvFrameExt, SendFrameExt},
-            peer::{LocalPeer, PEER, Peer},
-            serde::{ActorRefDto, ContinuationDto, ForwardInfo, FromTaggedBytes, MsgPackDto},
+            peer::{LocalPeer, PEER, Peer, relay_chain},
+            serde::{ActorRefDto, ContinuationDto, FromTaggedBytes, MsgPackDto},
         },
     },
     iroh::{
         PublicKey,
         endpoint::{RecvStream, SendStream},
     },
-    tracing::{debug, trace},
+    tracing::{error, trace, warn},
     url::Url,
 };
 
-#[cfg(wasm_browser)]
-use futures::future::LocalBoxFuture;
-
-#[cfg(all(feature = "remote", feature = "monitor"))]
-use {
-    crate::monitor::Update, theta_flume::unbounded_anonymous,
-    tracing::level_filters::STATIC_MAX_LEVEL,
+use crate::{
+    actor::{Actor, ActorId},
+    base::{BindingError, Hex, Ident, parse_ident},
+    compat,
+    context::BINDINGS,
+    forward_chain::ForwardChain,
+    message::{
+        Continuation, Escalation, InternalSignal, Message, MsgPack, MsgTx, RawSignal, SigTx,
+        WeakMsgTx, WeakSigTx,
+    },
+};
+#[cfg(feature = "monitor")]
+use crate::{
+    base::MonitorError,
+    monitor::{AnyUpdateTx, UpdateTx, monitor_local_id},
 };
 
-/// Trait for type-erased actor references.
+/// Work with actor references without knowing their concrete type.
 ///
-/// This trait allows working with actor references without knowing their specific type.
-/// It enables the framework to handle actors polymorphically, particularly for:
+/// # Uses
+///
 /// - Remote actor communication (serialization/deserialization)
 /// - Actor monitoring and observation
 /// - Dynamic actor lookup and binding
 ///
 /// # Implementation Note
 ///
-/// This trait is automatically implemented for all `ActorRef<A>` types.
-/// Users typically don't need to interact with this trait directly.
+/// All `ActorRef<A>` types implement this trait automatically.
 pub trait AnyActorRef: Debug + Send + Sync + Any {
-    /// Get the unique ID of the actor this reference points to.
-    ///
-    /// # Return
-    ///
-    /// An `Option<ActorId>` which is None if the actor is dropped.
     fn id(&self) -> Option<ActorId>;
 
-    /// Send raw tagged bytes to the actor (used for remote communication).
-    ///
-    /// # Errors
-    ///
-    /// Returns `BytesSendError` if deserialization fails or the actor's channel is closed.
     #[cfg(feature = "remote")]
-    fn send_tagged_bytes(&self, tag: Tag, bytes: Vec<u8>) -> Result<(), BytesSendError>;
+    fn send_tagged_bytes(
+        &self,
+        tag: Tag,
+        bytes: Vec<u8>,
+        k: Continuation,
+    ) -> Result<(), BytesSendError>;
 
-    /// Downcast to `&dyn Any` for type recovery.
-    ///
-    /// # Return
-    ///
-    /// An `Option<&dyn Any>` which is None if the actor is dropped.
     fn as_any(&self) -> Option<Box<dyn Any>>;
 
-    /// Serialize this reference for remote transmission.
-    ///
-    /// # Errors
-    ///
-    /// Returns `BindingError` if serialization fails.
     #[cfg(feature = "remote")]
     fn serialize(&self) -> Result<Vec<u8>, BindingError>;
 
-    /// Spawn a task that exports this actor to a remote peer.
-    ///
-    /// # Errors
-    ///
-    /// Returns `BindingError` if the export task cannot be started.
     #[cfg(feature = "remote")]
     fn spawn_export_task(
         &self,
@@ -225,11 +96,6 @@ pub trait AnyActorRef: Debug + Send + Sync + Any {
         reply_stream: SendStream,
     ) -> Result<(), BindingError>;
 
-    /// Set up observation of this actor via byte stream.
-    ///
-    /// # Errors
-    ///
-    /// Returns `MonitorError` if the monitoring stream cannot be established.
     #[cfg(all(feature = "remote", feature = "monitor"))]
     fn monitor_as_bytes(
         &self,
@@ -238,7 +104,6 @@ pub trait AnyActorRef: Debug + Send + Sync + Any {
         tx_stream: SendStream,
     ) -> Result<(), MonitorError>;
 
-    /// Get the type ID for this actor type.
     #[cfg(feature = "remote")]
     fn ty_id(&self) -> ActorTypeId;
 
@@ -246,10 +111,16 @@ pub trait AnyActorRef: Debug + Send + Sync + Any {
     fn sender_count(&self) -> usize;
 }
 
+pub trait Continuator: Send + 'static {
+    fn into_continuation(self, k: Continuation) -> Continuation;
+}
+
 /// A reference to an actor that can receive messages of type `A::Msg`.
 ///
-/// `ActorRef` is the primary way to communicate with actors. It provides methods
-/// for sending messages both fire-and-forget (`tell`) and request-response (`ask`).
+/// # Sending
+///
+/// - Fire and forget with `send(msg).forget()`.
+/// - Await a reply with `send(msg).no_timeout().await`.
 ///
 /// # Examples
 ///
@@ -273,11 +144,12 @@ pub trait AnyActorRef: Debug + Send + Sync + Any {
 ///     };
 /// }
 ///
-/// // Note: This is a compile-only example
-/// fn example() -> anyhow::Result<()> {
-///     // let ctx = RootContext::init_local();
-///     // let actor = ctx.spawn(Counter { value: 0 });
-///     // actor.tell(Inc(5))?;
+/// #[tokio::main]
+/// async fn main() -> anyhow::Result<()> {
+///     let ctx = RootContext::init_local();
+///     let actor = ctx.spawn(Counter { value: 0 });
+///     actor.send(Inc(5)).forget()?;
+///     assert_eq!(actor.send(Inc(2)).no_timeout().await?, 7);
 ///     Ok(())
 /// }
 /// ```
@@ -288,17 +160,15 @@ pub trait AnyActorRef: Debug + Send + Sync + Any {
 #[derive(Debug)]
 pub struct ActorRef<A: Actor>(pub(crate) MsgTx<A>);
 
-/// A weak reference to an actor.
+/// A reference that does not keep an actor alive.
 ///
-/// Unlike `ActorRef`, a `WeakActorRef` does not keep the actor alive.
-/// This is useful for:
+/// # Uses
+///
 /// - Breaking reference cycles between parent and child actors
 /// - Optional references that shouldn't prevent actor cleanup
 /// - Self-references within actor contexts (`ctx.this`)
 ///
-/// # Usage
-///
-/// Convert from strong to weak reference:
+/// # Downgrade a strong reference
 /// ```
 /// # use theta::prelude::*;
 /// # #[derive(Debug, Clone, ActorArgs)]
@@ -310,7 +180,7 @@ pub struct ActorRef<A: Actor>(pub(crate) MsgTx<A>);
 /// # }
 /// ```
 ///
-/// Try to upgrade back to strong reference:
+/// # Try to recover a strong reference
 /// ```
 /// # use theta::prelude::*;
 /// # use serde::{Serialize, Deserialize};
@@ -327,7 +197,7 @@ pub struct ActorRef<A: Actor>(pub(crate) MsgTx<A>);
 /// # fn example(weak_actor: WeakActorRef<MyActor>) -> Result<(), Box<dyn std::error::Error>> {
 /// if let Some(actor) = weak_actor.upgrade() {
 ///     // Actor is still alive, can send messages
-///     actor.tell(MyMessage)?;
+///     actor.send(MyMessage).forget()?;
 /// }
 /// # Ok(())
 /// # }
@@ -339,10 +209,10 @@ pub struct ActorRef<A: Actor>(pub(crate) MsgTx<A>);
 #[derive(Debug)]
 pub struct WeakActorRef<A: Actor>(pub(crate) WeakMsgTx<A>);
 
-/// A handle for sending control signals to an actor.
+/// A handle for sending control signals without knowing the actor type.
 ///
-/// `ActorHdl` allows sending lifecycle and supervision signals to actors
-/// without being tied to a specific actor type. This enables:
+/// # Uses
+///
 /// - Parent-child supervision relationships
 /// - Actor lifecycle management (start, stop, restart)
 /// - Escalation handling and error propagation
@@ -355,32 +225,14 @@ pub struct WeakActorRef<A: Actor>(pub(crate) WeakMsgTx<A>);
 ///
 /// # Usage
 ///
-/// Handles are typically used internally by the framework for supervision,
-/// but can be accessed via actor contexts for advanced use cases.
+/// The framework uses these internally; actor contexts also expose them.
 #[derive(Debug, Clone)]
 pub struct ActorHdl(pub(crate) SigTx);
 
-/// A weak handle for actor supervision.
-///
-/// Similar to `WeakActorRef`, this won't keep the actor alive but allows
-/// sending supervision signals.
+/// A supervision handle that does not keep the actor alive.
 #[derive(Debug, Clone)]
 pub struct WeakActorHdl(pub(crate) WeakSigTx);
 
-/// A builder for request-response messaging with optional timeout.
-///
-/// `MsgRequest` is created by calling `actor.ask(message)` and provides
-/// methods for configuring request behavior before sending.
-///
-/// # Methods
-///
-/// - `await` - Send the request and wait for response (default timeout)
-/// - `timeout(duration)` - Set a custom timeout before sending
-///
-/// # Type Parameters
-///
-/// * `A` - The target actor type
-/// * `M` - The message type being sent
 pub struct MsgRequest<'a, A, M>
 where
     A: Actor,
@@ -390,23 +242,11 @@ where
     msg: M,
 }
 
-/// A builder for sending control signals to actors.
-///
-/// Created internally for supervision and lifecycle management.
-/// Users typically don't interact with this type directly.
 pub struct SignalRequest<'a> {
     target_hdl: &'a ActorHdl,
     sig: InternalSignal,
 }
 
-/// A wrapper that adds timeout functionality to any future.
-///
-/// Created by calling `.timeout(duration)` on request builders.
-/// Automatically cancels the operation if it takes longer than specified.
-///
-/// # Type Parameters
-///
-/// * `R` - The underlying request type
 pub struct Deadline<'a, R>
 where
     R: IntoFuture,
@@ -416,10 +256,6 @@ where
     _phantom: PhantomData<&'a ()>,
 }
 
-/// Errors that can occur when sending raw bytes to actors.
-///
-/// This error type is used primarily for remote actor communication
-/// where messages are serialized as tagged bytes.
 #[cfg(feature = "remote")]
 #[derive(Debug, Error)]
 pub enum BytesSendError {
@@ -429,396 +265,177 @@ pub enum BytesSendError {
     SendError(#[from] SendError<(Tag, Vec<u8>)>),
 }
 
-/// Errors that can occur during request-response messaging.
-///
-/// This encompasses all possible failure modes when using `ask()` patterns:
-/// - Network/channel failures
-/// - Timeouts
-/// - Actor unavailability
-/// - Type mismatches
 #[derive(Debug, Error)]
 pub enum RequestError<T> {
-    /// The receiving actor dropped the response channel
     #[error(transparent)]
     Cancelled(#[from] Canceled),
-    /// Failed to send the message to the actor
     #[error(transparent)]
     SendError(#[from] SendError<T>),
-    /// The actor's response channel was closed
     #[error("receiving on a closed channel")]
     RecvError,
-    /// Failed to downcast the response to the expected type
     #[error("downcast failed")]
     DowncastError,
-    /// Failed to deserialize the response (remote actors)
     #[cfg(feature = "remote")]
     #[error(transparent)]
     DeserializeError(#[from] postcard::Error),
-    /// The request timed out waiting for a response
     #[error("timeout")]
     Timeout,
+}
+
+pub struct Forwarded<'a, A, M, C>
+where
+    A: Actor,
+    M: Message<A>,
+    C: ForwardChain<<M as Message<A>>::Return>,
+{
+    target: &'a ActorRef<A>,
+    msg: M,
+    chain: C,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Identity;
+
+pub struct ForwardThrough<C, Input> {
+    chain: C,
+    _in: PhantomData<fn(Input)>,
+}
+
+pub struct Timed<'a, A, M, Out, K = Identity>
+where
+    A: Actor,
+    M: Message<A>,
+{
+    target: &'a ActorRef<A>,
+    msg: M,
+    duration: Duration,
+    k_builder: K,
+    _out: PhantomData<fn() -> Out>,
+}
+
+pub type ForwardedTimed<'a, A, M, C> = Timed<
+    'a,
+    A,
+    M,
+    <C as ForwardChain<<M as Message<A>>::Return>>::Output,
+    ForwardThrough<C, <M as Message<A>>::Return>,
+>;
+
+pub struct Awaited<'a, A, M, Out, K = Identity>
+where
+    A: Actor,
+    M: Message<A>,
+{
+    target: &'a ActorRef<A>,
+    msg: M,
+    k_builder: K,
+    _out: PhantomData<fn() -> Out>,
+}
+
+pub type ForwardedAwaited<'a, A, M, C> = Awaited<
+    'a,
+    A,
+    M,
+    <C as ForwardChain<<M as Message<A>>::Return>>::Output,
+    ForwardThrough<C, <M as Message<A>>::Return>,
+>;
+
+pub enum SignalAckFuture {
+    Waiting(oneshot::Receiver<()>),
+    Err(Option<RequestError<RawSignal>>),
 }
 
 impl<A> ActorRef<A>
 where
     A: Actor,
 {
-    /// Get the unique identifier of the actor this reference points to.
-    ///
-    /// Get the unique ID of this actor.
-    ///
-    /// # Return
-    ///
-    /// An `ActorId` that uniquely identifies this actor instance within the system.
     pub fn id(&self) -> ActorId {
         self.0.id()
     }
 
-    /// Get the unique identifier for the actor reference instance.
-    ///
-    /// # Return
-    ///
-    /// A `u64` hash representing this specific `ActorRef` instance.
     pub fn ref_id(&self) -> usize {
         self.0.ptr_id()
     }
 
-    /// Get the actor's identifier as a byte slice for binding and lookup.
-    ///
-    /// # Return
-    ///
-    /// An `Ident` containing the actor ID in bytes format for registry operations.
     pub fn ident(&self) -> Ident {
         *self.0.id().as_bytes()
     }
 
-    /// Check if this reference points to a nil/null actor.
-    ///
-    /// # Return
-    ///
-    /// `true` if this reference points to a nil actor (invalid or uninitialized reference),
-    /// `false` if it points to a valid actor instance.
-    ///
-    /// # Usage
-    /// Check if this is a nil (invalid) actor reference.
-    ///
-    /// # Return
-    ///
-    /// `true` if this reference is nil, `false` otherwise.
     pub fn is_nil(&self) -> bool {
         self.0.id().is_nil()
     }
 
-    /// Send a fire-and-forget message to the actor.
+    /// Build a fire-and-forget, awaited, or forwarded request.
     ///
-    /// # Arguments
+    /// # Delivery
     ///
-    /// * `msg` - The message to send to the actor
-    ///
-    /// # Return
-    ///
-    /// `Result<(), SendError>` - Success or error if actor's mailbox is closed
-    ///
-    /// # Errors
-    ///
-    /// Returns `SendError` if the actor's mailbox is closed or full.
-    pub fn tell<M>(&self, msg: M) -> Result<(), SendError<(A::Msg, Continuation)>>
-    where
-        M: Message<A>,
-    {
-        self.send(msg.into(), Continuation::Nil)
-    }
-
-    /// Send a request-response message to the actor.
-    ///
-    /// # Arguments
-    ///
-    /// * `msg` - The message to send that expects a response
-    ///
-    /// # Return
-    ///
-    /// `MsgRequest` builder for configuring timeout before awaiting the response.
-    ///
-    /// # Note
-    ///
-    /// Always use timeouts to prevent hanging: `actor.ask(msg).timeout(duration).await`
-    pub const fn ask<M>(&self, msg: M) -> MsgRequest<'_, A, M>
+    /// Queuing starts at a terminal operation, not when the builder is created.
+    pub const fn send<M>(&self, msg: M) -> MsgRequest<'_, A, M>
     where
         M: Message<A>,
     {
         MsgRequest { target: self, msg }
     }
 
-    /// Forward a message to another actor, chaining the response back to original sender.
-    ///
-    /// # Arguments
-    ///
-    /// * `msg` - The message to forward
-    /// * `target` - The actor to forward the message to
-    ///
-    /// # Return
-    ///
-    /// `Result<(), SendError>` - Success or error if actor's mailbox is closed
-    ///
-    /// # Errors
-    ///
-    /// Returns `SendError` if this actor's mailbox is closed or full.
-    pub fn forward<M, B>(
-        &self,
-        msg: M,
-        target: ActorRef<B>,
-    ) -> Result<(), SendError<(A::Msg, Continuation)>>
-    where
-        M: Message<A>,
-        B: Actor,
-        <M as Message<A>>::Return: Message<B>,
-    {
-        let (tx, rx) = oneshot::channel::<Box<dyn Any + Send>>();
-
-        compat::spawn(async move {
-            let Ok(ret) = rx.await else {
-                return;
-            };
-
-            let b_msg = match ret.downcast::<<M as Message<A>>::Return>() {
-                Err(ret) => {
-                    #[cfg(not(feature = "remote"))]
-                    {
-                        return error!(
-                            % target, expected = type_name::<< M as Message < A >>::Return > (),
-                            "failed to downcast forwarded msg"
-                        );
-                    }
-
-                    #[cfg(feature = "remote")]
-                    {
-                        let Ok(tx) = ret.downcast::<oneshot::Sender<ForwardInfo>>() else {
-                            return error!(
-                                % target, expected_type = type_name::<< M as Message < A >>::Return
-                                > (),
-                                "failed to downcast forwarded msg (expected type or oneshot::Sender<ForwardInfo>)"
-                            );
-                        };
-
-                        let forward_info = ForwardInfo {
-                            actor_id: target.id(),
-                            tag: <<M as Message<A>>::Return as Message<B>>::TAG,
-                        };
-
-                        if tx.send(forward_info).is_err() {
-                            return error!(% target, "failed to send forward info");
-                        }
-
-                        return debug!(% target, "delegated forwarding",);
-                    }
-                }
-                Ok(b_msg) => b_msg,
-            };
-
-            if let Err(_err) = target.send((*b_msg).into(), Continuation::Nil) {
-                warn!(% target, "forward target terminated, message dropped");
-            }
-        });
-
-        let continuation = Continuation::forward(tx);
-
-        self.send(msg.into(), continuation)
-    }
-
-    /// Send a message and a continuation to the actor.
-    ///
-    /// # Arguments
-    ///
-    /// * `msg` - The message to send.
-    /// * `k` - The continuation to execute after sending the message.
-    ///
-    /// # Return
-    ///
-    /// `Result<(), SendError<(A::Msg, Continuation)>>` indicating success or failure.
-    ///
-    /// # Errors
-    ///
-    /// Returns `SendError` if the actor's message channel is closed.
-    ///
-    /// # Note
-    ///
-    /// This is the underlying raw operation of `tell`, `ask`, and `forward`
-    pub fn send(
+    /// Enqueue a message enum value and its raw continuation.
+    pub fn send_raw(
         &self,
         msg: A::Msg,
-        k: Continuation,
+        cont: Continuation,
     ) -> Result<(), SendError<(A::Msg, Continuation)>> {
-        self.0.send((msg, k))
+        self.0.send((msg, cont))
     }
 
-    /// Convert this strong reference to a weak reference.
-    ///
-    /// # Return
-    ///
-    /// `WeakActorRef<A>` that doesn't keep the actor alive.
     pub fn downgrade(&self) -> WeakActorRef<A> {
         WeakActorRef(self.0.downgrade())
     }
 
-    /// Check if the actor's message channel is closed (actor has terminated).
-    ///
-    /// # Return
-    ///
-    /// `true` if the actor has terminated, `false` if still running.
     pub fn is_closed(&self) -> bool {
         self.0.is_closed()
     }
 
-    /// Monitor this actor for state and status updates.
-    ///
-    /// Establishes monitoring for this actor instance, automatically determining
-    /// whether the actor is local or remote and routing the monitoring request
-    /// appropriately through the actor's unique ID.
-    ///
-    /// # Arguments
-    ///
-    /// * `tx` - Channel to send updates to
-    ///
-    /// # Return
-    ///
-    /// `Result<(), RemoteError>` - Success or error during observation setup
-    ///
-    /// # Errors
-    ///
-    /// Returns `RemoteError` if:
-    /// - Actor is not found locally or remotely
-    /// - Network connection to remote peer fails (for remote actors)
-    /// - Failed to send observation signal to actor
     #[cfg(all(feature = "monitor", feature = "remote"))]
     pub async fn monitor(&self, tx: UpdateTx<A>) -> Result<(), RemoteError> {
-        match LocalPeer::inst().get_import_public_key(&self.id()) {
+        match LocalPeer::import_public_key(&self.id()) {
             None => self.monitor_local(tx).map_err(RemoteError::MonitorError),
-            Some(public_key) => self.monitor_remote(public_key, tx).await,
+            Some(key) => self.monitor_remote(key, tx).await,
         }
     }
 
-    /// Monitor this local actor for state and status updates.
-    ///
-    /// Establishes monitoring for this local actor instance. This method is
-    /// more efficient than the general `monitor` method when you know the
-    /// actor is definitely local.
-    ///
-    /// # Arguments
-    ///
-    /// * `tx` - Channel to send updates to
-    ///
-    /// # Return
-    ///
-    /// `Result<(), MonitorError>` - Success or error during local observation setup
-    ///
-    /// # Errors
-    ///
-    /// Returns `MonitorError` if:
-    /// - Actor is not found locally
-    /// - Failed to send observation signal to actor
     #[cfg(feature = "monitor")]
     pub fn monitor_local(&self, tx: UpdateTx<A>) -> Result<(), MonitorError> {
         monitor_local_id(self.id(), tx)
     }
 
-    /// Monitor this remote actor for state and status updates.
-    ///
-    /// Establishes monitoring for this remote actor instance when you have
-    /// the public key of the peer hosting it. This method bypasses local
-    /// lookup and directly connects to the specified remote peer.
-    ///
-    /// # Arguments
-    ///
-    /// * `public_key` - Public key of the remote peer hosting the actor
-    /// * `tx` - Channel to send updates to
-    ///
-    /// # Return
-    ///
-    /// `Result<(), RemoteError>` - Success or error during remote observation setup
-    ///
-    /// # Errors
-    ///
-    /// Returns `RemoteError` if:
-    /// - Incorrect public key provided
-    /// - Connection to remote peer fails
-    /// - Remote actor is not found on the specified peer
-    /// - Network communication errors occur
     #[cfg(all(feature = "monitor", feature = "remote"))]
-    pub async fn monitor_remote(
-        &self,
-        public_key: PublicKey,
-        tx: UpdateTx<A>,
-    ) -> Result<(), RemoteError> {
-        monitor_remote_id(self.id(), public_key, tx).await
+    pub async fn monitor_remote(&self, key: PublicKey, tx: UpdateTx<A>) -> Result<(), RemoteError> {
+        monitor_remote_id(self.id(), key, tx).await
     }
 
-    /// Look up an actor by identifier or URL.
-    ///
-    /// Determines lookup type by URL parsing - if successful performs remote lookup,
-    /// otherwise performs local lookup. May establish network connection for URLs.
-    ///
-    /// # Errors
-    ///
-    /// Returns `RemoteError` if the actor is not found or the network connection fails.
     #[cfg(feature = "remote")]
-    pub async fn lookup(ident_or_url: impl AsRef<str>) -> Result<Self, RemoteError> {
-        let ident_or_url = ident_or_url.as_ref();
+    pub async fn lookup(target: impl AsRef<str>) -> Result<Self, RemoteError> {
+        let target = target.as_ref();
 
-        match Url::parse(ident_or_url) {
-            Err(_) => Ok(Self::lookup_local(ident_or_url)?),
+        match Url::parse(target) {
+            Err(_) => Ok(Self::lookup_local(target)?),
             Ok(url) => {
-                let (ident, public_key) = parse_url(&url)?;
+                let (ident, key) = parse_url(&url)?;
 
-                Ok(Self::lookup_remote_impl(ident, public_key).await??)
+                Ok(Self::lookup_remote_impl(ident, key).await??)
             }
         }
     }
 
-    /// Look up an actor on a specific remote node.
-    ///
-    /// # Arguments
-    ///
-    /// * `ident` - The identifier of the actor on the remote node
-    /// * `public_key` - The public key of the target remote node
-    ///
-    /// # Return
-    ///
-    /// - `Ok(Ok(ActorRef<A>))` if the remote actor is found and accessible
-    /// - `Ok(Err(LookupError))` if the actor is not found on the remote node
-    /// - `Err(RemoteError)` if network communication fails
-    ///
-    /// # Errors
-    ///
-    /// Returns `RemoteError` if the network connection fails or the actor is not found.
-    ///
-    /// # Network Effects
-    ///
-    /// Establishes network connection to remote peer if not already connected.
     #[cfg(feature = "remote")]
     pub async fn lookup_remote(
         ident: impl AsRef<str>,
-        public_key: PublicKey,
+        key: PublicKey,
     ) -> Result<Result<Self, BindingError>, RemoteError> {
         let ident = parse_ident(ident.as_ref())?;
 
-        Self::lookup_remote_impl(ident, public_key).await
+        Self::lookup_remote_impl(ident, key).await
     }
 
-    /// Look up an actor in the local actor registry.
-    ///
-    /// # Arguments
-    ///
-    /// * `ident` - The identifier to look up (name or UUID bytes)
-    ///
-    /// # Return
-    ///
-    /// `Result<ActorRef<A>, LookupError>` - The actor reference or lookup error.
-    ///
-    /// # Errors
-    ///
-    /// Returns `LookupError` if:
-    /// - Actor not found by the given identifier
-    /// - Type mismatch between expected and actual actor type
     pub fn lookup_local(ident: impl AsRef<str>) -> Result<Self, BindingError> {
         let ident = parse_ident(ident.as_ref())?;
 
@@ -828,9 +445,9 @@ where
     #[cfg(feature = "remote")]
     pub(crate) async fn lookup_remote_impl(
         ident: Ident,
-        public_key: PublicKey,
+        key: PublicKey,
     ) -> Result<Result<Self, BindingError>, RemoteError> {
-        let peer = LocalPeer::inst().get_or_connect_peer(public_key);
+        let peer = LocalPeer::inst().get_or_connect_peer(key);
 
         peer.lookup(ident).await
     }
@@ -838,11 +455,11 @@ where
     pub(crate) fn lookup_local_impl(ident: &Ident) -> Result<Self, BindingError> {
         let entry = BINDINGS.get(ident).ok_or(BindingError::NotFound)?;
 
-        let Some(any_actor) = entry.as_any() else {
+        let Some(any) = entry.as_any() else {
             return Err(BindingError::NotFound);
         };
 
-        let actor = any_actor
+        let actor = any
             .downcast_ref::<Self>()
             .ok_or(BindingError::DowncastError)?;
 
@@ -892,8 +509,8 @@ impl<A> Display for ActorRef<A>
 where
     A: Actor,
 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}({})", type_name::<A>(), Hex(self.0.id().as_bytes()))
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(fmt, "{}({})", type_name::<A>(), Hex(self.0.id().as_bytes()))
     }
 }
 
@@ -903,11 +520,16 @@ impl<A: Actor + Any> AnyActorRef for ActorRef<A> {
     }
 
     #[cfg(feature = "remote")]
-    fn send_tagged_bytes(&self, tag: Tag, bytes: Vec<u8>) -> Result<(), BytesSendError> {
+    fn send_tagged_bytes(
+        &self,
+        tag: Tag,
+        bytes: Vec<u8>,
+        cont: Continuation,
+    ) -> Result<(), BytesSendError> {
         trace!(tag, bytes = bytes.len(), target = % self, "sending tagged bytes",);
         let msg = <A::Msg as FromTaggedBytes>::from(tag, &bytes)?;
 
-        self.send(msg, Continuation::Nil)
+        self.send_raw(msg, cont)
             .map_err(|_| SendError((tag, bytes)))?;
 
         Ok(())
@@ -930,72 +552,98 @@ impl<A: Actor + Any> AnyActorRef for ActorRef<A> {
         mut reply_stream: SendStream,
     ) -> Result<(), BindingError> {
         compat::spawn({
-            let this = self.clone();
+            let actor = self.clone();
 
             PEER.scope(peer.clone(), async move {
-                trace!(actor = % this, "listening exported",);
+                trace!(actor = % actor, "listening exported",);
                 let mut buf = Vec::new();
 
                 loop {
                     buf.clear();
 
                     if let Err(err) = rx_stream.recv_frame_into(&mut buf).await {
-                        return warn!(actor = % this, % err, "stopped exported",);
+                        return warn!(actor = % actor, err = %err, "stopped exported",);
                     }
-                    #[cfg(feature = "verbose")]
-                    debug!(actor = % this, bytes = buf.len(), "received remote message",);
 
                     let (msg, k_dto) = match postcard::from_bytes::<MsgPackDto<A>>(&buf) {
                         Err(err) => {
-                            error!(% err, "failed to deserialize remote message");
+                            error!(err = %err, "failed to deserialize remote message");
 
                             continue;
                         }
-                        Ok(msg_k_dto) => msg_k_dto,
+                        Ok(dto) => dto,
                     };
 
                     match k_dto {
-                        ContinuationDto::Reply => {
-                            let (reply_tx, reply_rx) = oneshot::channel::<Vec<u8>>();
-                            let k = Continuation::BinReply {
-                                peer: peer.clone(),
-                                reply_tx,
-                            };
-                            #[cfg(feature = "verbose")]
-                            debug!(to = % this, msg = ? msg, "dispatching ask to actor");
+                        ContinuationDto::Nil => {
+                            let cont = Continuation::Nil;
 
-                            if let Err(err) = this.send(msg, k) {
-                                break warn!(actor = % this, % err, "stopped exported");
+                            if let Err(err) = actor.send_raw(msg, cont) {
+                                break warn!(actor = % actor, err = %err, "stopped exported");
+                            }
+                        }
+                        ContinuationDto::Reply => {
+                            let (cont, reply_rx) = Continuation::bin_reply(peer.clone());
+
+                            if let Err(err) = actor.send_raw(msg, cont) {
+                                break warn!(actor = % actor, err = %err, "stopped exported");
                             }
 
                             let Ok(bytes) = reply_rx.await else {
                                 break warn!(
-                                    actor = % this, "reply oneshot cancelled (actor dropped?)"
+                                    actor = % actor, "reply oneshot cancelled (actor dropped?)"
                                 );
                             };
 
                             if let Err(err) = reply_stream.send_frame(bytes).await {
                                 warn!(
-                                    actor = % this, % err,
+                                    actor = % actor, err = %err,
                                     "failed to send reply on bi-stream, skipping"
                                 );
                             }
                         }
-                        ContinuationDto::Nil => {
-                            let k = Continuation::Nil;
-                            #[cfg(feature = "verbose")]
-                            debug!(to = % this, msg = ? msg, "dispatching tell to actor");
+                        ContinuationDto::Forward(hops) => {
+                            let (cont, orx) = Continuation::bin_reply(peer.clone());
 
-                            if let Err(err) = this.send(msg, k) {
-                                break warn!(actor = % this, % err, "stopped exported");
+                            if let Err(err) = actor.send_raw(msg, cont) {
+                                break warn!(actor = % actor, err = %err, "stopped exported");
                             }
+
+                            let Ok(reply_bytes) = orx.await else {
+                                break warn!(
+                                    actor = % actor, "reply oneshot cancelled (actor dropped?)"
+                                );
+                            };
+
+                            let (final_tx, final_rx) = oneshot::channel::<Vec<u8>>();
+                            let relay_fut =
+                                relay_chain(reply_bytes, hops, true, peer.clone(), Some(final_tx));
+                            let writer = async {
+                                if let Ok(bytes) = final_rx.await
+                                    && let Err(err) = reply_stream.send_frame(bytes).await
+                                {
+                                    warn!(
+                                        actor = % actor, err = %err, "failed to write forward reply"
+                                    );
+                                }
+                            };
+
+                            futures::join!(relay_fut, writer);
                         }
-                        ContinuationDto::Forward { .. } => {
-                            let k: Continuation = k_dto.into();
+                        ContinuationDto::ForwardForget(hops) => {
+                            let (cont, orx) = Continuation::bin_reply(peer.clone());
 
-                            if let Err(err) = this.send(msg, k) {
-                                break warn!(actor = % this, % err, "stopped exported");
+                            if let Err(err) = actor.send_raw(msg, cont) {
+                                break warn!(actor = % actor, err = %err, "stopped exported");
                             }
+
+                            let Ok(reply) = orx.await else {
+                                break warn!(
+                                    actor = % actor, "reply oneshot cancelled (actor dropped?)"
+                                );
+                            };
+
+                            relay_chain(reply, hops, false, peer.clone(), None).await;
                         }
                     }
                 }
@@ -1014,7 +662,23 @@ impl<A: Actor + Any> AnyActorRef for ActorRef<A> {
     ) -> Result<(), MonitorError> {
         let (tx, rx) = unbounded_anonymous::<Update<A>>();
 
-        if STATIC_MAX_LEVEL >= tracing::Level::WARN {
+        if STATIC_MAX_LEVEL < tracing::Level::WARN {
+            compat::spawn(PEER.scope(peer, async move {
+                loop {
+                    let Some(update) = rx.recv().await else {
+                        return;
+                    };
+
+                    let Ok(bytes) = postcard::to_stdvec(&update) else {
+                        continue;
+                    };
+
+                    if tx_stream.send_frame(bytes).await.is_err() {
+                        break;
+                    }
+                }
+            }));
+        } else {
             let (remote, actor) = (format!("{peer}"), format!("{self}"));
 
             compat::spawn(PEER.scope(peer, async move {
@@ -1030,7 +694,7 @@ impl<A: Actor + Any> AnyActorRef for ActorRef<A> {
                     let bytes = match postcard::to_stdvec(&update) {
                         Err(err) => {
                             warn!(
-                                % actor, % remote, % err, "failed to serialize update"
+                                % actor, % remote, err = %err, "failed to serialize update"
                             );
 
                             continue;
@@ -1040,24 +704,8 @@ impl<A: Actor + Any> AnyActorRef for ActorRef<A> {
 
                     if let Err(err) = tx_stream.send_frame(bytes).await {
                         break warn!(
-                            % actor, % remote, % err, "failed to send serialized update"
+                            % actor, % remote, err = %err, "failed to send serialized update"
                         );
-                    }
-                }
-            }));
-        } else {
-            compat::spawn(PEER.scope(peer, async move {
-                loop {
-                    let Some(update) = rx.recv().await else {
-                        return;
-                    };
-
-                    let Ok(bytes) = postcard::to_stdvec(&update) else {
-                        continue;
-                    };
-
-                    if tx_stream.send_frame(bytes).await.is_err() {
-                        break;
                     }
                 }
             }));
@@ -1084,22 +732,12 @@ impl<A> WeakActorRef<A>
 where
     A: Actor,
 {
-    /// Get the unique identifier of the actor this weak reference points to.
-    ///
-    /// # Return
-    ///
-    /// An `Option<ActorId>` which is None if the actor is dropped.
     pub fn ref_id(&self) -> usize {
         self.0.ptr_id()
     }
 
-    /// Attempt to upgrade this weak reference to a strong reference.
-    ///
-    /// # Return
-    ///
-    /// `Some(ActorRef<A>)` if the actor is still alive, `None` if terminated.
     pub fn upgrade(&self) -> Option<ActorRef<A>> {
-        self.0.upgrade().map(|tx| ActorRef(tx))
+        self.0.upgrade().map(|t| ActorRef(t))
     }
 }
 
@@ -1121,10 +759,15 @@ where
     }
 
     #[cfg(feature = "remote")]
-    fn send_tagged_bytes(&self, tag: Tag, bytes: Vec<u8>) -> Result<(), BytesSendError> {
+    fn send_tagged_bytes(
+        &self,
+        tag: Tag,
+        bytes: Vec<u8>,
+        cont: Continuation,
+    ) -> Result<(), BytesSendError> {
         match self.upgrade() {
             None => Err(BytesSendError::SendError(SendError((tag, bytes)))),
-            Some(actor) => actor.send_tagged_bytes(tag, bytes),
+            Some(actor) => actor.send_tagged_bytes(tag, bytes, cont),
         }
     }
 
@@ -1139,7 +782,7 @@ where
     fn serialize(&self) -> Result<Vec<u8>, BindingError> {
         match self.upgrade() {
             None => Err(BindingError::NotFound),
-            Some(actor) => actor.serialize(),
+            Some(actor) => AnyActorRef::serialize(&actor),
         }
     }
 
@@ -1147,12 +790,12 @@ where
     fn spawn_export_task(
         &self,
         peer: Peer,
-        rx_stream: RecvStream,
-        reply_stream: SendStream,
+        recv: RecvStream,
+        reply: SendStream,
     ) -> Result<(), BindingError> {
         match self.upgrade() {
             None => Err(BindingError::NotFound),
-            Some(actor) => actor.spawn_export_task(peer, rx_stream, reply_stream),
+            Some(actor) => actor.spawn_export_task(peer, recv, reply),
         }
     }
 
@@ -1161,11 +804,11 @@ where
         &self,
         peer: Peer,
         hdl: ActorHdl,
-        tx_stream: SendStream,
+        send: SendStream,
     ) -> Result<(), MonitorError> {
         match self.upgrade() {
             None => Err(MonitorError::SigSendError),
-            Some(actor) => actor.monitor_as_bytes(peer, hdl, tx_stream),
+            Some(actor) => actor.monitor_as_bytes(peer, hdl, send),
         }
     }
 
@@ -1184,35 +827,16 @@ where
 }
 
 impl ActorHdl {
-    #[allow(dead_code)]
     pub(crate) fn id(&self) -> ActorId {
         self.0.id()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) const fn ask_sig(&self, sig: InternalSignal) -> SignalRequest<'_> {
-        SignalRequest {
-            target_hdl: self,
-            sig,
-        }
-    }
-
-    /// Fire-and-forget signal: no allocation.
-    #[allow(dead_code)]
-    pub(crate) fn tell_sig(&self, sig: InternalSignal) -> Result<(), SendError<RawSignal>> {
-        self.raw_send(sig.into_raw(None))
     }
 
     pub(crate) fn downgrade(&self) -> WeakActorHdl {
         WeakActorHdl(self.0.downgrade())
     }
 
-    pub(crate) fn escalate(
-        &self,
-        this_hdl: Self,
-        escalation: Escalation,
-    ) -> Result<(), SendError<RawSignal>> {
-        self.raw_send(RawSignal::Escalation(this_hdl, escalation))
+    pub(crate) fn escalate(&self, hdl: Self, esc: Escalation) -> Result<(), SendError<RawSignal>> {
+        self.raw_send(RawSignal::Escalation(hdl, esc))
     }
 
     #[cfg(feature = "monitor")]
@@ -1237,111 +861,291 @@ impl WeakActorHdl {
     }
 }
 
+impl Continuator for Identity {
+    #[inline]
+    fn into_continuation(self, cont: Continuation) -> Continuation {
+        cont
+    }
+}
+
+impl<C, Input> Continuator for ForwardThrough<C, Input>
+where
+    C: ForwardChain<Input>,
+    Input: Send + 'static,
+{
+    #[inline]
+    fn into_continuation(self, cont: Continuation) -> Continuation {
+        let tx_aw = match cont {
+            Continuation::Reply(tx) => tx,
+            other => unreachable!("ForwardThrough::into_continuation expects Reply, got {other:?}"),
+        };
+
+        let mut chain = self.chain.build(Vec::new());
+
+        chain.insert(0, tx_aw);
+
+        Continuation::Forward(chain)
+    }
+}
+
 impl<'a, A, M> MsgRequest<'a, A, M>
 where
     A: Actor,
     M: Message<A>,
 {
-    /// Set a timeout for this message request.
-    ///
-    /// # Arguments
-    ///
-    /// * `duration` - Maximum time to wait for a response
-    ///
-    /// # Return
-    ///
-    /// `Deadline` that will timeout if the actor doesn't respond within the duration.
-    pub const fn timeout(self, duration: Duration) -> Deadline<'a, Self> {
-        Deadline {
-            request: self,
-            duration,
-            _phantom: PhantomData,
+    pub fn timeout(self, dur: Duration) -> Timed<'a, A, M, <M as Message<A>>::Return> {
+        Timed {
+            target: self.target,
+            msg: self.msg,
+            duration: dur,
+            k_builder: Identity,
+            _out: PhantomData,
+        }
+    }
+
+    pub fn timeout_secs(self, secs: u64) -> Timed<'a, A, M, <M as Message<A>>::Return> {
+        self.timeout(Duration::from_secs(secs))
+    }
+
+    pub fn timeout_millis(self, msec: u64) -> Timed<'a, A, M, <M as Message<A>>::Return> {
+        self.timeout(Duration::from_millis(msec))
+    }
+
+    pub fn timeout_micros(self, usec: u64) -> Timed<'a, A, M, <M as Message<A>>::Return> {
+        self.timeout(Duration::from_micros(usec))
+    }
+
+    pub fn no_timeout(self) -> Awaited<'a, A, M, <M as Message<A>>::Return> {
+        Awaited {
+            target: self.target,
+            msg: self.msg,
+            k_builder: Identity,
+            _out: PhantomData,
+        }
+    }
+
+    pub fn forget(self) -> Result<(), SendError<(A::Msg, Continuation)>> {
+        self.target.send_raw(self.msg.into(), Continuation::Nil)
+    }
+
+    pub fn forward<C>(self, chain: C) -> Forwarded<'a, A, M, C>
+    where
+        C: ForwardChain<<M as Message<A>>::Return>,
+    {
+        Forwarded {
+            target: self.target,
+            msg: self.msg,
+            chain,
         }
     }
 }
 
-impl<'a, A, M> IntoFuture for MsgRequest<'a, A, M>
+impl<'a, A, M, C> Forwarded<'a, A, M, C>
 where
     A: Actor,
     M: Message<A>,
+    C: ForwardChain<<M as Message<A>>::Return>,
 {
-    type Output = Result<<M as Message<A>>::Return, RequestError<MsgPack<A>>>;
+    pub fn timeout(self, dur: Duration) -> ForwardedTimed<'a, A, M, C> {
+        Timed {
+            target: self.target,
+            msg: self.msg,
+            duration: dur,
+            k_builder: ForwardThrough {
+                chain: self.chain,
+                _in: PhantomData,
+            },
+            _out: PhantomData,
+        }
+    }
 
+    pub fn timeout_secs(self, secs: u64) -> ForwardedTimed<'a, A, M, C> {
+        self.timeout(Duration::from_secs(secs))
+    }
+
+    pub fn timeout_millis(self, msec: u64) -> ForwardedTimed<'a, A, M, C> {
+        self.timeout(Duration::from_millis(msec))
+    }
+
+    pub fn timeout_micros(self, usec: u64) -> ForwardedTimed<'a, A, M, C> {
+        self.timeout(Duration::from_micros(usec))
+    }
+
+    pub fn no_timeout(self) -> ForwardedAwaited<'a, A, M, C> {
+        Awaited {
+            target: self.target,
+            msg: self.msg,
+            k_builder: ForwardThrough {
+                chain: self.chain,
+                _in: PhantomData,
+            },
+            _out: PhantomData,
+        }
+    }
+
+    pub fn forget(self) -> Result<(), SendError<(A::Msg, Continuation)>> {
+        let chain = self.chain.build(Vec::new());
+
+        self.target
+            .send_raw(self.msg.into(), Continuation::ForwardForget(chain))
+    }
+}
+
+#[cfg(not(feature = "remote"))]
+impl<'a, A, M, Out, K> IntoFuture for Awaited<'a, A, M, Out, K>
+where
+    A: Actor,
+    M: Message<A>,
+    Out: Send + 'static,
+    K: Continuator,
+{
+    type Output = Result<Out, RequestError<MsgPack<A>>>;
     type IntoFuture = BoxFuture<'a, Self::Output>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
+            let cont = self.k_builder.into_continuation(Continuation::reply(tx));
 
-            self.target
-                .0
-                .send((self.msg.into(), Continuation::reply(tx)))?;
+            self.target.send_raw(self.msg.into(), cont)?;
 
             let ret = rx.await?;
 
-            match ret.downcast::<M::Return>() {
+            let ret: Box<dyn Any + Send> =
+                match ret.downcast::<(Box<dyn Any + Send>, Continuation)>() {
+                    Ok(bundle) => bundle.0,
+                    Err(raw) => raw,
+                };
+
+            match ret.downcast::<Out>() {
+                Ok(val) => Ok(*val),
+                Err(_) => Err(RequestError::DowncastError),
+            }
+        })
+    }
+}
+
+#[cfg(feature = "remote")]
+impl<'a, A, M, Out, K> IntoFuture for Awaited<'a, A, M, Out, K>
+where
+    A: Actor,
+    M: Message<A>,
+    Out: Send + 'static + for<'de> Deserialize<'de>,
+    K: Continuator,
+{
+    type Output = Result<Out, RequestError<MsgPack<A>>>;
+    type IntoFuture = BoxFuture<'a, Self::Output>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            let cont = self.k_builder.into_continuation(Continuation::reply(tx));
+
+            self.target.send_raw(self.msg.into(), cont)?;
+
+            let ret = rx.await?;
+
+            let ret: Box<dyn Any + Send> =
+                match ret.downcast::<(Box<dyn Any + Send>, Continuation)>() {
+                    Ok(bundle) => bundle.0,
+                    Err(raw) => raw,
+                };
+
+            match ret.downcast::<Out>() {
+                Ok(val) => Ok(*val),
                 Err(ret) => {
-                    #[cfg(not(feature = "remote"))]
-                    return Err(RequestError::DowncastError);
+                    let Ok(reply_rx) = ret.downcast::<oneshot::Receiver<(Peer, Vec<u8>)>>() else {
+                        return Err(RequestError::DowncastError);
+                    };
 
-                    #[cfg(feature = "remote")]
-                    {
-                        let Ok(remote_reply_rx) =
-                            ret.downcast::<oneshot::Receiver<(Peer, Vec<u8>)>>()
-                        else {
-                            return Err(RequestError::DowncastError);
-                        };
+                    let (peer, bytes) = reply_rx.await?;
+                    let res = PEER.sync_scope(peer, || postcard::from_bytes::<Out>(&bytes))?;
 
-                        let (peer, bytes) = remote_reply_rx.await?;
-                        let res =
-                            PEER.sync_scope(peer, || postcard::from_bytes::<M::Return>(&bytes))?;
-
-                        Ok(res)
-                    }
+                    Ok(res)
                 }
-                Ok(res) => Ok(*res),
+            }
+        })
+    }
+}
+
+#[cfg(not(feature = "remote"))]
+impl<'a, A, M, Out, K> IntoFuture for Timed<'a, A, M, Out, K>
+where
+    A: Actor,
+    M: Message<A>,
+    Out: Send + 'static,
+    K: Continuator,
+{
+    type Output = Result<Out, RequestError<MsgPack<A>>>;
+    type IntoFuture = BoxFuture<'a, Self::Output>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        let duration = self.duration;
+        let awaited = Awaited::<'a, A, M, Out, K> {
+            target: self.target,
+            msg: self.msg,
+            k_builder: self.k_builder,
+            _out: PhantomData,
+        };
+
+        Box::pin(async move {
+            match compat::timeout(duration, awaited.into_future()).await {
+                Ok(res) => res,
+                Err(_) => Err(RequestError::Timeout),
+            }
+        })
+    }
+}
+
+#[cfg(feature = "remote")]
+impl<'a, A, M, Out, K> IntoFuture for Timed<'a, A, M, Out, K>
+where
+    A: Actor,
+    M: Message<A>,
+    Out: Send + 'static + for<'de> Deserialize<'de>,
+    K: Continuator,
+{
+    type Output = Result<Out, RequestError<MsgPack<A>>>;
+    type IntoFuture = BoxFuture<'a, Self::Output>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        let duration = self.duration;
+        let awaited = Awaited::<'a, A, M, Out, K> {
+            target: self.target,
+            msg: self.msg,
+            k_builder: self.k_builder,
+            _out: PhantomData,
+        };
+
+        Box::pin(async move {
+            match compat::timeout(duration, awaited.into_future()).await {
+                Ok(res) => res,
+                Err(_) => Err(RequestError::Timeout),
             }
         })
     }
 }
 
 impl<'a> SignalRequest<'a> {
-    /// Set a timeout for this signal request.
-    ///
-    /// # Arguments
-    ///
-    /// * `duration` - Maximum time to wait for signal acknowledgment
-    ///
-    /// # Return
-    ///
-    /// `Deadline` that will timeout if the signal isn't acknowledged within the duration.
-    pub const fn timeout(self, duration: Duration) -> Deadline<'a, Self> {
+    pub const fn timeout(self, dur: Duration) -> Deadline<'a, Self> {
         Deadline {
             request: self,
-            duration,
+            duration: dur,
             _phantom: PhantomData,
         }
     }
 }
 
-/// Concrete future for signal acknowledgment — no `BoxFuture` heap allocation.
-pub enum SignalAckFuture {
-    #[doc(hidden)]
-    Waiting(oneshot::Receiver<()>),
-    #[doc(hidden)]
-    Err(Option<RequestError<RawSignal>>),
-}
-
 impl Future for SignalAckFuture {
     type Output = Result<(), RequestError<RawSignal>>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
         match this {
-            Self::Waiting(rx) => match Pin::new(rx).poll(cx) {
+            Self::Waiting(rx) => match Pin::new(rx).poll(ctx) {
                 Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-                Poll::Ready(Err(e)) => Poll::Ready(Err(RequestError::Cancelled(e))),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(RequestError::Cancelled(err))),
                 Poll::Pending => Poll::Pending,
             },
             Self::Err(err) => Poll::Ready(Err(err
@@ -1353,7 +1157,6 @@ impl Future for SignalAckFuture {
 
 impl IntoFuture for SignalRequest<'_> {
     type Output = Result<(), RequestError<RawSignal>>;
-
     type IntoFuture = SignalAckFuture;
 
     fn into_future(self) -> Self::IntoFuture {
@@ -1361,7 +1164,7 @@ impl IntoFuture for SignalRequest<'_> {
 
         match self.target_hdl.raw_send(self.sig.into_raw(Some(tx))) {
             Ok(()) => SignalAckFuture::Waiting(rx),
-            Err(e) => SignalAckFuture::Err(Some(e.into())),
+            Err(err) => SignalAckFuture::Err(Some(err.into())),
         }
     }
 }
@@ -1373,14 +1176,13 @@ where
     R::IntoFuture: Send,
 {
     type Output = Result<T, RequestError<S>>;
-
     type IntoFuture = BoxFuture<'a, Self::Output>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             match compat::timeout(self.duration, self.request.into_future()).await {
                 Err(_) => Err(RequestError::Timeout),
-                Ok(result) => result,
+                Ok(res) => res,
             }
         })
     }
@@ -1392,14 +1194,13 @@ where
     R: 'a + IntoFuture<Output = Result<T, RequestError<S>>>,
 {
     type Output = Result<T, RequestError<S>>;
-
     type IntoFuture = LocalBoxFuture<'a, Self::Output>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             match compat::timeout(self.duration, self.request.into_future()).await {
                 Err(_) => Err(RequestError::Timeout),
-                Ok(result) => result,
+                Ok(res) => res,
             }
         })
     }

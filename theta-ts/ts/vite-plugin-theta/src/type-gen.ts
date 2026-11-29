@@ -15,6 +15,7 @@ export function generateTypeDeclaration(
   pkgDir: string,
   moduleName: string,
   actors: ActorInfo[] = [],
+  hooksEnabled = false,
 ): void {
   // Use .js for path — bundler moduleResolution finds the adjacent .d.ts
   let relJs = path
@@ -32,7 +33,29 @@ export function generateTypeDeclaration(
     `export declare function initTheta(): Promise<string>;`,
   ];
 
-  if (actors.length > 0) {
+  const sendActors = actors.filter((actor) => actor.messages.length > 0);
+  if (sendActors.length > 0) {
+    const imports = sendActors.flatMap(({ name }) => [`${name}Msg`, `${name}Returns`]);
+    lines.push(`import type { ${imports.join(", ")} } from '${relJs}';`);
+    lines.push(`declare module '${relJs}' {`);
+    for (const { name, refName } of sendActors) {
+      const result = `Promise<${name}Returns[keyof M & keyof ${name}Returns]>`;
+      lines.push(
+        `  interface ${refName} {`,
+        `    send<M extends ${name}Msg>(msg: M): {`,
+        `      forget(): void;`,
+        `      noTimeout(): ${result};`,
+        `      timeoutMillis(ms: number): ${result};`,
+        `      timeoutSecs(secs: number): ${result};`,
+        `      timeoutMicros(us: number): ${result};`,
+        `    };`,
+        `  }`,
+      );
+    }
+    lines.push(`}`);
+  }
+
+  if (hooksEnabled && actors.length > 0) {
     // Import actor types needed for hook declarations
     const typeImports = actors.flatMap((a) => [a.refName, a.viewName]);
     lines.push(`import type { ${typeImports.join(", ")} } from '${relJs}';`);

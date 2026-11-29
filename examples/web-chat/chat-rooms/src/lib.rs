@@ -1,7 +1,7 @@
 use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
-use theta::prelude::*;
+use theta::prelude::{Actor, actor};
 use theta_macros::ActorArgs;
 #[cfg(feature = "ts")]
 use theta_macros::TsType;

@@ -10,10 +10,7 @@ use crate::{
     context::{Context, RootContext, spawn_with_id_impl},
 };
 
-/// Trait for storage backends that can persist actor state.
-///
-/// Implementations provide read/write operations for actor snapshots
-/// to various storage systems (filesystem, S3, databases, etc.).
+/// Read and write actor snapshots through a storage backend.
 pub trait PersistentStorage: Send + Sync {
     /// Try to read a snapshot for the given actor ID.
     fn try_read(&self, id: ActorId) -> impl Future<Output = Result<Vec<u8>, anyhow::Error>> + Send;
@@ -26,11 +23,7 @@ pub trait PersistentStorage: Send + Sync {
     ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
 }
 
-/// Trait for actors that support state persistence.
-///
-/// Persistent actors can save snapshots of their state and be recovered
-/// from those snapshots. The snapshot type must implement all necessary
-/// traits for serialization and actor initialization.
+/// Save actor state as a snapshot and recover an actor from it.
 ///
 /// # Example
 ///
@@ -38,7 +31,7 @@ pub trait PersistentStorage: Send + Sync {
 /// use theta::prelude::*;
 /// use serde::{Serialize, Deserialize};
 ///
-/// #[derive(Debug, Clone, Serialize, Deserialize, ActorArgs)]
+/// #[derive(Debug, Clone, Serialize, Deserialize, ActorArgs, PersistentActor)]
 /// struct Counter {
 ///     value: i64,
 /// }
@@ -46,9 +39,9 @@ pub trait PersistentStorage: Send + Sync {
 /// #[derive(Debug, Clone, Serialize, Deserialize)]
 /// struct Increment(i64);
 ///
-/// // The `snapshot` flag automatically implements PersistentActor
+/// // The derive implements PersistentActor
 /// // with Snapshot = Counter, RuntimeArgs = (), ActorArgs = Counter
-/// #[actor("12345678-1234-5678-9abc-123456789abc", snapshot)]
+/// #[actor("12345678-1234-5678-9abc-123456789abc")]
 /// impl Actor for Counter {
 ///     const _: () = {
 ///         async |Increment(amount): Increment| {
@@ -60,7 +53,8 @@ pub trait PersistentStorage: Send + Sync {
 pub trait PersistentActor: Actor {
     /// The snapshot type that captures this actor's persistable state.
     ///
-    /// This type must:
+    /// # Bounds
+    ///
     /// - Be serializable (`Serialize` + `Deserialize`)
     /// - Convert from the actor state (`From<&Self>`)
     /// - Be usable as actor initialization arguments (`ActorArgs<Actor = Self>`)
@@ -71,22 +65,21 @@ pub trait PersistentActor: Actor {
         + Serialize
         + for<'a> Deserialize<'a>
         + for<'a> From<&'a Self>;
-
-    /// Runtime arguments passed to `persistent_args` along with the snapshot.
-    ///
-    /// For actors using the `snapshot` macro attribute, this defaults to `()`.
+    /// Arguments passed to `persistent_args`; the derive uses `()`.
     type RuntimeArgs: Debug + Send;
-
     /// Actor arguments type used to initialize the actor.
     ///
-    /// For actors using the `snapshot` macro attribute without value, it is `Actor` itself.
-    /// For actors using `snapshot` with a some type implementing `ActorArgs`, it is that type.
+    /// # Derive
+    ///
+    /// - The default is the actor itself.
+    /// - `#[theta(snapshot = Type)]` uses `Type` if it implements `ActorArgs`.
     type ActorArgs: ActorArgs<Actor = Self>;
 
     /// Combine a snapshot and runtime arguments to create actor arguments.
     ///
-    /// For actors using the `snapshot` macro attribute, this simply returns the snapshot
-    /// since `RuntimeArgs = ()` and `ActorArgs = Snapshot`.
+    /// # Derive
+    ///
+    /// Returns the snapshot unchanged because the runtime arguments are `()`.
     fn persistent_args(
         snapshot: Self::Snapshot,
         runtime_args: Self::RuntimeArgs,
@@ -97,16 +90,16 @@ pub trait PersistentActor: Actor {
 pub trait PersistentSpawnExt {
     /// Spawn an actor with persistence support.
     ///
-    /// This method will:
+    /// # Recovery
+    ///
     /// 1. Try to load an existing snapshot from storage
     /// 2. If found, use it to restore the actor state
     /// 3. If not found, initialize the actor with the provided arguments
     ///
-    /// **Warning**: The caller must ensure no more than one actor is spawned
-    /// with the same ID, as this can lead to undefined behavior.
+    /// # Warnings
     ///
-    /// **Note**: This method does not automatically save snapshots. If you need
-    /// automatic snapshots, implement the saving logic in `ActorArgs::initialize`.
+    /// - Do not spawn multiple actors with the same ID.
+    /// - For automatic snapshots, add saving logic to `ActorArgs::initialize`.
     ///
     /// # Arguments
     ///
@@ -124,9 +117,8 @@ pub trait PersistentSpawnExt {
         Args: ActorArgs,
         <Args as ActorArgs>::Actor: PersistentActor;
 
-    /// - Since it coerce the given Id to actor, it is callers' responsibility to ensure no more than one actor is spawned with the same ID.
-    ///     - Failure to do so will not result error immediately, but latened undefined behavior.
-    /// - It does not invoke [`PersistentContextExt::save_snapshot`] automatically, it should be specified in [`ActorArgs::initialize`] if needed.
+    /// - Spawn at most one actor with this ID; duplicates may fail later.
+    /// - In `ActorArgs::initialize`, call the context's `save_snapshot`.
     fn respawn<S, B>(
         &self,
         storage: &S,
@@ -137,9 +129,8 @@ pub trait PersistentSpawnExt {
         S: PersistentStorage,
         B: Actor + PersistentActor;
 
-    /// - Since it coerce the given Id to actor, it is callers' responsibility to ensure no more than one actor is spawned with the same ID.
-    ///     - Failure to do so will not result error immediately, but latened undefined behavior.
-    /// - It does not invoke [`PersistentContextExt::save_snapshot`] automatically, it should be specified in [`ActorArgs::initialize`] if needed.
+    /// - Spawn at most one actor with this ID; duplicates may fail later.
+    /// - In `ActorArgs::initialize`, call the context's `save_snapshot`.
     fn respawn_or<S, Args>(
         &self,
         storage: &S,
@@ -159,10 +150,7 @@ pub trait PersistentContextExt<A>
 where
     A: Actor + PersistentActor,
 {
-    /// Save a snapshot of the actor's current state to storage.
-    ///
-    /// This method should only be called for actors with known IDs to avoid
-    /// accumulating garbage data in storage.
+    /// Save state for an actor with a known ID to avoid orphaned snapshots.
     fn save_snapshot<S: PersistentStorage>(
         &self,
         storage: &S,
@@ -207,7 +195,7 @@ where
         &self,
         storage: &S,
         actor_id: ActorId,
-        runtime_args: B::RuntimeArgs,
+        runtime: B::RuntimeArgs,
     ) -> Result<ActorRef<B>, PersistenceError>
     where
         S: PersistentStorage,
@@ -216,7 +204,7 @@ where
         let bytes = storage.try_read(actor_id).await?;
         let snapshot: B::Snapshot =
             postcard::from_bytes(&bytes).map_err(PersistenceError::DeserializeError)?;
-        let args = B::persistent_args(snapshot, runtime_args);
+        let args = B::persistent_args(snapshot, runtime);
         let actor = self.spawn_persistent(storage, actor_id, args).await?;
 
         Ok(actor)
@@ -226,9 +214,8 @@ where
         &self,
         storage: &S,
         actor_id: ActorId,
-        runtime_args: impl FnOnce() -> <<Args as ActorArgs>::Actor as PersistentActor>::RuntimeArgs
-        + Send,
-        default_args: impl FnOnce() -> Args + Send,
+        runtime: impl FnOnce() -> <<Args as ActorArgs>::Actor as PersistentActor>::RuntimeArgs + Send,
+        defaults: impl FnOnce() -> Args + Send,
     ) -> Result<ActorRef<Args::Actor>, PersistenceError>
     where
         S: PersistentStorage,
@@ -242,9 +229,7 @@ where
                     > ()), % err, "failed to read snapshot"
                 );
 
-                return self
-                    .spawn_persistent(storage, actor_id, default_args())
-                    .await;
+                return self.spawn_persistent(storage, actor_id, defaults()).await;
             }
             Ok(bytes) => bytes,
         };
@@ -258,14 +243,12 @@ where
                     > ()), % err, "failed to deserialize snapshot"
                 );
 
-                return self
-                    .spawn_persistent(storage, actor_id, default_args())
-                    .await;
+                return self.spawn_persistent(storage, actor_id, defaults()).await;
             }
             Ok(snapshot) => snapshot,
         };
 
-        let args = Args::Actor::persistent_args(snapshot, runtime_args());
+        let args = Args::Actor::persistent_args(snapshot, runtime());
 
         self.spawn_persistent(storage, actor_id, args).await
     }
@@ -294,7 +277,7 @@ impl PersistentSpawnExt for RootContext {
         &self,
         storage: &S,
         actor_id: ActorId,
-        runtime_args: B::RuntimeArgs,
+        runtime: B::RuntimeArgs,
     ) -> Result<ActorRef<B>, PersistenceError>
     where
         S: PersistentStorage,
@@ -303,7 +286,7 @@ impl PersistentSpawnExt for RootContext {
         let bytes = storage.try_read(actor_id).await?;
         let snapshot: B::Snapshot =
             postcard::from_bytes(&bytes).map_err(PersistenceError::DeserializeError)?;
-        let args = B::persistent_args(snapshot, runtime_args);
+        let args = B::persistent_args(snapshot, runtime);
         let actor = self.spawn_persistent(storage, actor_id, args).await?;
 
         Ok(actor)
@@ -313,8 +296,8 @@ impl PersistentSpawnExt for RootContext {
         &self,
         storage: &S,
         actor_id: ActorId,
-        runtime_args: impl FnOnce() -> <<Args as ActorArgs>::Actor as PersistentActor>::RuntimeArgs,
-        default_args: impl FnOnce() -> Args,
+        runtime: impl FnOnce() -> <<Args as ActorArgs>::Actor as PersistentActor>::RuntimeArgs,
+        defaults: impl FnOnce() -> Args,
     ) -> Result<ActorRef<Args::Actor>, PersistenceError>
     where
         S: PersistentStorage,
@@ -328,9 +311,7 @@ impl PersistentSpawnExt for RootContext {
                     > ()), % err, "failed to read snapshot"
                 );
 
-                return self
-                    .spawn_persistent(storage, actor_id, default_args())
-                    .await;
+                return self.spawn_persistent(storage, actor_id, defaults()).await;
             }
             Ok(bytes) => bytes,
         };
@@ -344,14 +325,12 @@ impl PersistentSpawnExt for RootContext {
                     > ()), % err, "failed to deserialize snapshot"
                 );
 
-                return self
-                    .spawn_persistent(storage, actor_id, default_args())
-                    .await;
+                return self.spawn_persistent(storage, actor_id, defaults()).await;
             }
             Ok(snapshot) => snapshot,
         };
 
-        let args = Args::Actor::persistent_args(snapshot, runtime_args());
+        let args = Args::Actor::persistent_args(snapshot, runtime());
 
         self.spawn_persistent(storage, actor_id, args).await
     }

@@ -1,10 +1,10 @@
-//! `#[derive(TsType)]` — generates typed TypeScript interfaces for structs and enums.
+//! `#[derive(TsType)]` generates TypeScript types for Rust structs and enums.
 //!
-//! When applied to a struct, emits a `#[wasm_bindgen(typescript_custom_section)]`
-//! with `export interface StructName { field: tsType; ... }`.
-//! When applied to an enum, emits a discriminated union following serde's
-//! externally-tagged convention.
-//! Only active when both `ts` feature and `wasm32` target are enabled.
+//! # Output
+//!
+//! - Structs: interfaces in a `typescript_custom_section`.
+//! - Enums: discriminated unions matching Serde's external tagging.
+//! - Output is enabled only on `wasm32` with the `ts` feature.
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{
@@ -13,17 +13,17 @@ use syn::{
 };
 
 /// Entry point for `#[derive(TsType)]`.
-pub fn derive_ts_type_impl(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    let name = input.ident.to_string();
-    let generic_params = collect_generic_params(&input.generics);
-    let generic_decl = format_generic_decl(&generic_params);
+pub fn derive_ts_type_impl(src: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let src = parse_macro_input!(src as DeriveInput);
+    let name = src.ident.to_string();
+    let params = collect_generic_params(&src.generics);
+    let decl = format_generic_decl(&params);
 
-    match &input.data {
-        Data::Struct(s) => derive_struct(&name, &generic_decl, &s.fields, &input.ident),
-        Data::Enum(e) => derive_enum(&name, &generic_decl, e, &input.ident),
+    match &src.data {
+        Data::Struct(params) => derive_struct(&name, &decl, &params.fields, &src.ident),
+        Data::Enum(err) => derive_enum(&name, &decl, err, &src.ident),
         Data::Union(_) => syn::Error::new_spanned(
-            &input.ident,
+            &src.ident,
             "TsType can only be derived for structs and enums",
         )
         .to_compile_error()
@@ -32,18 +32,18 @@ pub fn derive_ts_type_impl(input: proc_macro::TokenStream) -> proc_macro::TokenS
 }
 
 /// Map a `syn::Type` to a TypeScript type string (for use from ts.rs).
-pub fn rust_type_to_ts_string(ty: &Type) -> String {
-    rust_type_to_ts(ty)
+pub fn rust_type_to_ts_string(typ: &Type) -> String {
+    rust_type_to_ts(typ)
 }
 
 /// Map a `syn::TypePath` to a TypeScript type string (for view types).
-pub fn rust_type_to_ts_from_path(tp: &TypePath) -> String {
-    rust_type_to_ts(&Type::Path(tp.clone()))
+pub fn rust_type_to_ts_from_path(param: &TypePath) -> String {
+    rust_type_to_ts(&Type::Path(param.clone()))
 }
 
 /// Map a Rust type to a TypeScript type string.
-fn rust_type_to_ts(ty: &Type) -> String {
-    match ty {
+fn rust_type_to_ts(rust_ty: &Type) -> String {
+    match rust_ty {
         Type::Path(TypePath { path, .. }) => {
             let Some(seg) = path.segments.last() else {
                 return "any".to_string();
@@ -72,9 +72,9 @@ fn rust_type_to_ts(ty: &Type) -> String {
                     format!("Record<{key}, {val}>")
                 }
                 "Result" => {
-                    let (ok, err) = extract_two_generic_args(&seg.arguments);
+                    let (ok_ty, err) = extract_two_generic_args(&seg.arguments);
 
-                    format!("{{ Ok: {ok} }} | {{ Err: {err} }}")
+                    format!("{{ Ok: {ok_ty} }} | {{ Err: {err} }}")
                 }
                 "ActorRef" => {
                     let inner = extract_first_generic_arg(&seg.arguments);
@@ -84,7 +84,7 @@ fn rust_type_to_ts(ty: &Type) -> String {
                 other => other.to_string(),
             }
         }
-        Type::Reference(r) => rust_type_to_ts(&r.elem),
+        Type::Reference(path) => rust_type_to_ts(&path.elem),
         Type::Tuple(tuple) => {
             if tuple.elems.is_empty() {
                 "void".to_string()
@@ -100,24 +100,24 @@ fn rust_type_to_ts(ty: &Type) -> String {
 
 /// Extract the first generic argument's TS representation.
 fn extract_first_generic_arg(args: &PathArguments) -> String {
-    let syn::PathArguments::AngleBracketed(ab) = args else {
+    let syn::PathArguments::AngleBracketed(args) = args else {
         return "any".to_string();
     };
 
-    let Some(syn::GenericArgument::Type(ty)) = ab.args.first() else {
+    let Some(syn::GenericArgument::Type(typ)) = args.args.first() else {
         return "any".to_string();
     };
 
-    rust_type_to_ts(ty)
+    rust_type_to_ts(typ)
 }
 
 /// Extract two generic arguments (e.g. for `HashMap<K, V>`).
 fn extract_two_generic_args(args: &PathArguments) -> (String, String) {
-    let syn::PathArguments::AngleBracketed(ab) = args else {
+    let syn::PathArguments::AngleBracketed(args) = args else {
         return ("string".to_string(), "any".to_string());
     };
 
-    let mut iter = ab.args.iter();
+    let mut iter = args.args.iter();
 
     let key = iter
         .next()
@@ -165,24 +165,24 @@ fn derive_struct(
         Fields::Named(named) => named
             .named
             .iter()
-            .map(|f| {
-                let field_name = f.ident.as_ref().unwrap().to_string();
-                let ts_ty = rust_type_to_ts(&f.ty);
+            .map(|field| {
+                let name = field.ident.as_ref().unwrap().to_string();
+                let ts_ty = rust_type_to_ts(&field.ty);
 
-                format!("  {field_name}: {ts_ty};")
+                format!("  {name}: {ts_ty};")
             })
             .collect::<Vec<_>>()
             .join("\n"),
         Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
             let ts_ty = rust_type_to_ts(&unnamed.unnamed.first().unwrap().ty);
-            let ts_section = format!("export type {name}{generic_decl} = {ts_ty};");
+            let section = format!("export type {name}{generic_decl} = {ts_ty};");
 
-            return generate_custom_section(&ts_section).into();
+            return generate_custom_section(&section).into();
         }
         Fields::Unit => {
-            let ts_section = format!("export type {name}{generic_decl} = null;");
+            let section = format!("export type {name}{generic_decl} = null;");
 
-            return generate_custom_section(&ts_section).into();
+            return generate_custom_section(&section).into();
         }
         Fields::Unnamed(_) => {
             return syn::Error::new_spanned(
@@ -209,20 +209,20 @@ fn derive_enum(
     let variants: Vec<String> = data
         .variants
         .iter()
-        .map(|v| {
-            let variant_name = v.ident.to_string();
+        .map(|variant| {
+            let variant_name = variant.ident.to_string();
 
-            match &v.fields {
+            match &variant.fields {
                 Fields::Unit => format!("\"{variant_name}\""),
                 Fields::Named(named) => {
                     let fields: Vec<String> = named
                         .named
                         .iter()
-                        .map(|f| {
-                            let field_name = f.ident.as_ref().unwrap().to_string();
-                            let ts_ty = rust_type_to_ts(&f.ty);
+                        .map(|field| {
+                            let name = field.ident.as_ref().unwrap().to_string();
+                            let ts_ty = rust_type_to_ts(&field.ty);
 
-                            format!("{field_name}: {ts_ty}")
+                            format!("{name}: {ts_ty}")
                         })
                         .collect();
 
@@ -230,17 +230,17 @@ fn derive_enum(
                 }
                 Fields::Unnamed(unnamed) => {
                     if unnamed.unnamed.len() == 1 {
-                        let ts_ty = rust_type_to_ts(&unnamed.unnamed.first().unwrap().ty);
+                        let t = rust_type_to_ts(&unnamed.unnamed.first().unwrap().ty);
 
-                        format!("{{ {variant_name}: {ts_ty} }}")
+                        format!("{{ {variant_name}: {t} }}")
                     } else {
-                        let elems: Vec<String> = unnamed
+                        let elts: Vec<String> = unnamed
                             .unnamed
                             .iter()
                             .map(|f| rust_type_to_ts(&f.ty))
                             .collect();
 
-                        format!("{{ {variant_name}: [{}] }}", elems.join(", "))
+                        format!("{{ {variant_name}: [{}] }}", elts.join(", "))
                     }
                 }
             }
@@ -259,11 +259,11 @@ fn derive_enum(
 }
 
 /// Emit a `typescript_custom_section` const.
-fn generate_custom_section(ts_section: &str) -> TokenStream {
+fn generate_custom_section(section: &str) -> TokenStream {
     quote! {
         #[cfg(all(feature = "ts", target_arch = "wasm32"))] #[allow(non_upper_case_globals)] const _
         : () = {
         #[::theta_ts::prelude::wasm_bindgen::prelude::wasm_bindgen(typescript_custom_section)] const
-        TS_TYPE : &'static str = # ts_section; };
+        TS_TYPE : &'static str = # section; };
     }
 }

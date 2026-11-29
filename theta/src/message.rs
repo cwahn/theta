@@ -1,15 +1,9 @@
-//! Message types and traits for actor communication.
-//!
-//! This module defines the core message system used by actors to communicate.
-//! The main trait is [`Message`] which defines how messages are processed.
+#[cfg(not(feature = "remote"))]
+use std::panic::UnwindSafe;
 use std::{any::Any, fmt::Debug, future::Future};
 
 use futures::channel::oneshot;
 use theta_flume::{Receiver, Sender, WeakSender};
-
-#[cfg(feature = "monitor")]
-use crate::monitor::AnyUpdateTx;
-use crate::{actor::Actor, actor_ref::ActorHdl, context::Context};
 #[cfg(feature = "remote")]
 use {
     crate::remote::{
@@ -19,36 +13,19 @@ use {
     serde::{Deserialize, Serialize},
 };
 
-#[cfg(not(feature = "remote"))]
-use std::panic::UnwindSafe;
+#[cfg(feature = "monitor")]
+use crate::monitor::AnyUpdateTx;
+use crate::{actor::Actor, actor_ref::ActorHdl, context::Context};
 
-/// Trait for messages that can be sent to actors.
-///
-/// This trait is typically implemented automatically by the `#[actor]` macro
-/// for each message type defined in the actor's behavior block.
-///
-/// # Type Parameters
-///
-/// * `A` - The actor type that can handle this message
 pub trait Message<A: Actor>: Debug + Send + Into<A::Msg> + 'static {
-    /// The return type when processing this message.
-    ///
-    /// For local-only actors, this can be any `Send + UnwindSafe` type.
-    /// For remote-capable actors, it must also be serializable.
-    #[cfg(not(feature = "remote"))]
-    type Return: Send + UnwindSafe + 'static;
-
-    #[cfg(feature = "remote")]
-    type Return: Debug + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static;
-
-    /// Tag used for identifying this message type in remote communication.
     #[cfg(feature = "remote")]
     const TAG: Tag;
 
-    /// Process this message with the given actor state.
-    ///
-    /// This method is called when the message is delivered to an actor.
-    /// It should not be called directly by user code.
+    #[cfg(not(feature = "remote"))]
+    type Return: Send + UnwindSafe + 'static;
+    #[cfg(feature = "remote")]
+    type Return: Debug + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static;
+
     fn process(
         state: &mut A,
         ctx: &Context<A>,
@@ -63,7 +40,6 @@ pub trait Message<A: Actor>: Debug + Send + Into<A::Msg> + 'static {
         async move { Box::new(Self::process(state, ctx, msg).await) as Box<dyn Any + Send> }
     }
 
-    /// Returned buffer will be reused for next serialization
     #[cfg(feature = "remote")]
     fn process_to_bytes(
         state: &mut A,
@@ -79,22 +55,15 @@ pub trait Message<A: Actor>: Debug + Send + Into<A::Msg> + 'static {
     }
 }
 
-/// One-shot acknowledgment sender for signal completion.
-pub(crate) type SigAck = oneshot::Sender<()>;
-/// One-shot sender for type-erased values in actor responses.
 pub type OneShotAny = oneshot::Sender<Box<dyn Any + Send>>;
-/// One-shot sender for serialized bytes in remote responses.
 pub type OneShotBytes = oneshot::Sender<Vec<u8>>;
 
-/// A continuation is another actor, which is regular actor or reply channel.
-///
-/// Per specification, address does not need to tell the identity of the actor,
-/// Which means this is kind of ad-hoc address of continuation actor.
 #[derive(Debug)]
 pub enum Continuation {
     Nil,
     Reply(OneShotAny),
-    Forward(OneShotAny),
+    Forward(Vec<OneShotAny>),
+    ForwardForget(Vec<OneShotAny>),
     #[cfg(feature = "remote")]
     BinReply {
         peer: Peer,
@@ -112,25 +81,17 @@ pub enum Continuation {
     },
 }
 
-/// A message pack containing a message and its continuation.
 pub type MsgPack<A> = (<A as Actor>::Msg, Continuation);
-/// Channel for sending messages to actors.
 pub type MsgTx<A> = Sender<MsgPack<A>>;
-/// Weak reference to message sender that won't prevent actor shutdown.
 pub type WeakMsgTx<A> = WeakSender<MsgPack<A>>;
-/// Channel for receiving messages in actor mailboxes.
 pub type MsgRx<A> = Receiver<MsgPack<A>>;
 
-/// Actor lifecycle control signals.
 #[derive(Debug, Clone, Copy)]
 pub enum Signal {
-    /// Restart the actor terminating all the descendants
     Restart,
-    /// Terminate the actor with all the descendants
     Terminate,
 }
 
-/// Error information for actor supervision and error handling.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "remote", derive(Serialize, Deserialize))]
 pub enum Escalation {
@@ -139,8 +100,8 @@ pub enum Escalation {
     Supervise(String),
 }
 
-/// Internal supervision and control signals for actor management.
-#[derive(Debug)]
+pub type SigAck = oneshot::Sender<()>;
+
 pub enum RawSignal {
     #[cfg(feature = "monitor")]
     Monitor(AnyUpdateTx),
@@ -152,66 +113,42 @@ pub enum RawSignal {
     Terminate(Option<SigAck>),
 }
 
-/// Channel for sending shutdown signals to actors.
 pub type SigTx = Sender<RawSignal>;
-/// Weak reference to signal sender that won't prevent actor shutdown.
 pub type WeakSigTx = WeakSender<RawSignal>;
-/// Channel for receiving shutdown signals in actors.
 pub type SigRx = Receiver<RawSignal>;
 
-/// Internal signal variants without notification channels.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum InternalSignal {
+pub enum InternalSignal {
     Pause,
     Resume,
     Restart,
     Terminate,
 }
 
-impl Continuation {
-    /// Create a reply continuation with the given response channel.
-    ///
-    /// # Arguments
-    ///
-    /// * `tx` - Channel for sending the reply
-    ///
-    /// # Return
-    ///
-    /// `Continuation::Reply` variant for direct responses.
-    pub fn reply(tx: OneShotAny) -> Self {
-        Self::Reply(tx)
-    }
-
-    /// Create a forward continuation with the given response channel.
-    ///
-    /// # Arguments
-    ///
-    /// * `tx` - Channel for forwarding the response
-    ///
-    /// # Return
-    ///
-    /// `Continuation::Forward` variant for message forwarding.
-    pub fn forward(tx: OneShotAny) -> Self {
-        Self::Forward(tx)
-    }
-
-    /// Check if this continuation is nil (no response expected).
-    ///
-    /// # Return
-    ///
-    /// `true` if this is a nil continuation, `false` otherwise.
-    pub const fn is_nil(&self) -> bool {
-        matches!(self, Self::Nil)
+impl std::fmt::Debug for RawSignal {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Escalation(hdl, esc) => {
+                fmt.debug_tuple("Escalation").field(hdl).field(esc).finish()
+            }
+            Self::ChildDropped => write!(fmt, "ChildDropped"),
+            Self::Pause(ack) => fmt.debug_tuple("Pause").field(ack).finish(),
+            Self::Resume(ack) => fmt.debug_tuple("Resume").field(ack).finish(),
+            Self::Restart(ack) => fmt.debug_tuple("Restart").field(ack).finish(),
+            Self::Terminate(ack) => fmt.debug_tuple("Terminate").field(ack).finish(),
+            #[cfg(feature = "monitor")]
+            Self::Monitor(_) => write!(fmt, "Monitor"),
+        }
     }
 }
 
 impl InternalSignal {
-    pub(crate) const fn into_raw(self, k: Option<SigAck>) -> RawSignal {
+    pub const fn into_raw(self, ack: Option<SigAck>) -> RawSignal {
         match self {
-            Self::Pause => RawSignal::Pause(k),
-            Self::Resume => RawSignal::Resume(k),
-            Self::Restart => RawSignal::Restart(k),
-            Self::Terminate => RawSignal::Terminate(k),
+            Self::Pause => RawSignal::Pause(ack),
+            Self::Resume => RawSignal::Resume(ack),
+            Self::Restart => RawSignal::Restart(ack),
+            Self::Terminate => RawSignal::Terminate(ack),
         }
     }
 }
@@ -222,5 +159,18 @@ impl From<Signal> for InternalSignal {
             Signal::Restart => Self::Restart,
             Signal::Terminate => Self::Terminate,
         }
+    }
+}
+
+impl Continuation {
+    pub fn reply(tx: OneShotAny) -> Self {
+        Self::Reply(tx)
+    }
+
+    #[cfg(feature = "remote")]
+    pub(crate) fn bin_reply(peer: Peer) -> (Self, oneshot::Receiver<Vec<u8>>) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+
+        (Self::BinReply { peer, reply_tx }, reply_rx)
     }
 }

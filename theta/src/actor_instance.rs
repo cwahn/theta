@@ -5,7 +5,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use futures::{FutureExt, channel::oneshot, future::Either, future::select};
+use futures::{
+    FutureExt,
+    channel::oneshot,
+    future::{Either, select},
+};
 use pin_utils::pin_mut;
 use tracing::error;
 
@@ -30,7 +34,7 @@ pub struct ActorConfig<A: Actor, Args: ActorArgs<Actor = A>> {
     #[cfg(feature = "monitor")]
     pub(crate) monitor: Monitor<A>,
     pub(crate) args: Args,
-    pub(crate) mb_restart_k: Option<SigAck>,
+    pub(crate) restart_ack: Option<SigAck>,
 }
 
 /// Actor state container with configuration and hash.
@@ -57,7 +61,7 @@ pub enum Cont {
 
 /// Active actor instance with its execution continuation.
 pub struct ActorInst<A: Actor, Args: ActorArgs<Actor = A>> {
-    k: Cont,
+    cont: Cont,
     state: ActorState<A, Args>,
 }
 
@@ -75,39 +79,39 @@ where
 {
     pub(crate) fn new(
         this: WeakActorRef<A>,
-        parent_hdl: ActorHdl,
+        parent: ActorHdl,
         this_hdl: ActorHdl,
         sig_rx: SigRx,
         msg_rx: MsgRx<A>,
         args: Args,
     ) -> Self {
-        let child_hdls = Arc::new(Mutex::new(Vec::new()));
+        let children = Arc::new(Mutex::new(Vec::new()));
         let ctx = Context {
             this,
             this_hdl,
-            child_hdls,
+            child_hdls: children,
         };
-        let mb_restart_k = None;
+        let ack = None;
         #[cfg(feature = "monitor")]
         let monitor = Monitor::default();
 
         Self {
             ctx,
-            parent_hdl,
+            parent_hdl: parent,
             sig_rx,
             msg_rx,
             #[cfg(feature = "monitor")]
             monitor,
             args,
-            mb_restart_k,
+            restart_ack: ack,
         }
     }
 
     pub(crate) async fn exec(self) {
-        let mut mb_config = Some(self);
+        let mut next = Some(self);
 
-        while let Some(config) = mb_config {
-            mb_config = config.exec_impl().await;
+        while let Some(config) = next {
+            next = config.exec_impl().await;
         }
     }
 
@@ -115,23 +119,20 @@ where
         let mb_inst = self.init_instance().await;
 
         let inst = match mb_inst {
-            Err((config, e)) => {
-                config
-                    .parent_hdl
-                    .escalate(config.ctx.this_hdl.clone(), e)
-                    .expect("Escalation should not fail");
+            Err((config, esc)) => {
+                let _ = config.parent_hdl.escalate(config.ctx.this_hdl.clone(), esc);
 
                 return config.wait_signal().await;
             }
             Ok(inst) => inst,
         };
 
-        let mut lifecycle = Lifecycle::Running(inst);
+        let mut life = Lifecycle::Running(inst);
 
         loop {
-            match lifecycle {
+            match life {
                 Lifecycle::Running(inst) => {
-                    lifecycle = inst.run().await;
+                    life = inst.run().await;
                 }
                 Lifecycle::Restarting(config) => return Some(config),
                 Lifecycle::Exit => return None,
@@ -141,24 +142,24 @@ where
 
     async fn init_instance(self) -> Result<ActorInst<A, Args>, (Self, Escalation)> {
         Ok(ActorInst {
-            k: Cont::Process,
+            cont: Cont::Process,
             state: ActorState::init(self).await?,
         })
     }
 
     async fn wait_signal(mut self) -> Option<Self> {
-        let sig = self.sig_rx.recv().await.unwrap();
+        let sig = self.sig_rx.recv().await?;
 
         match sig {
-            RawSignal::Restart(k) => {
-                self.mb_restart_k = k;
+            RawSignal::Restart(ack) => {
+                self.restart_ack = ack;
 
                 Some(self)
             }
-            RawSignal::Terminate(Some(k))
-            | RawSignal::Pause(Some(k))
-            | RawSignal::Resume(Some(k)) => {
-                let _ = k.send(());
+            RawSignal::Terminate(Some(ack))
+            | RawSignal::Pause(Some(ack))
+            | RawSignal::Resume(Some(ack)) => {
+                let _ = ack.send(());
 
                 None
             }
@@ -183,20 +184,20 @@ where
                 self.state
                     .config
                     .monitor
-                    .update(&Update::Status((&self.k).into()));
+                    .update(&Update::Status((&self.cont).into()));
             }
 
-            self.k = match self.k {
+            self.cont = match self.cont {
                 Cont::Process => self.state.process().await,
-                Cont::Pause(k) => self.state.pause(k).await,
+                Cont::Pause(ack) => self.state.pause(ack).await,
                 Cont::WaitSignal => self.state.wait_signal().await,
-                Cont::Resume(k) => self.state.resume(k).await,
-                Cont::Supervise(c, e) => self.state.supervise(c, e).await,
+                Cont::Resume(ack) => self.state.resume(ack).await,
+                Cont::Supervise(hdl, esc) => self.state.supervise(hdl, esc).await,
                 Cont::CleanupChildren => self.state.cleanup_children(),
-                Cont::Panic(e) => self.state.escalate(e).await,
-                Cont::Restart(k) => return self.state.restart(k).await,
+                Cont::Panic(esc) => self.state.escalate(esc).await,
+                Cont::Restart(ack) => return self.state.restart(ack).await,
                 Cont::Drop => return self.state.drop().await,
-                Cont::Terminate(k) => return self.state.terminate(k).await,
+                Cont::Terminate(ack) => return self.state.terminate(ack).await,
             };
         }
     }
@@ -213,26 +214,26 @@ where
         let (ctx, cfg) = config.ctx_cfg();
         let init_res = Args::initialize(ctx, cfg).catch_unwind().await;
 
-        if let Some(k) = config.mb_restart_k.take() {
-            let _ = k.send(());
+        if let Some(ack) = config.restart_ack.take() {
+            let _ = ack.send(());
         }
 
         let state = match init_res {
-            Err(e) => {
+            Err(err) => {
                 config.ctx.child_hdls.clear_poison();
 
-                return Err((config, Escalation::Initialize(panic_msg(e))));
+                return Err((config, Escalation::Initialize(panic_msg(err))));
             }
             Ok(state) => state,
         };
 
         #[cfg(feature = "monitor")]
-        let hash_code = state.hash_code();
+        let hash = state.hash_code();
 
         Ok(Self {
             state,
             #[cfg(feature = "monitor")]
-            hash: hash_code,
+            hash,
             config,
         })
     }
@@ -253,7 +254,8 @@ where
                     pin_mut!(msg_fut);
 
                     match select(sig_fut, msg_fut).await {
-                        Either::Left((mb_sig, _)) => Recv::Sig(mb_sig.unwrap()),
+                        Either::Left((Some(sig), _)) => Recv::Sig(sig),
+                        Either::Left((None, _)) => return Cont::Drop,
                         Either::Right((mb_msg_k, _)) => Recv::Msg(mb_msg_k),
                     }
                 }
@@ -263,7 +265,7 @@ where
             match recv {
                 Recv::Sig(sig) => match self.process_sig(sig) {
                     None => {}
-                    Some(k) => return k,
+                    Some(cont) => return cont,
                 },
                 Recv::Msg(None) => {
                     if self.config.sig_rx.sender_count() <= DROP_HDL_COUNT {
@@ -273,8 +275,8 @@ where
                     return Cont::WaitSignal;
                 }
                 Recv::Msg(Some(msg_k)) => {
-                    if let Some(k) = self.process_msg(msg_k).await {
-                        return k;
+                    if let Some(cont) = self.process_msg(msg_k).await {
+                        return cont;
                     }
                 }
             }
@@ -294,25 +296,27 @@ where
         self.config.monitor.add_monitor(*tx);
     }
 
-    async fn pause(&mut self, k: Option<SigAck>) -> Cont {
-        self.signal_children(InternalSignal::Pause, k).await;
+    async fn pause(&mut self, ack: Option<SigAck>) -> Cont {
+        self.signal_children(InternalSignal::Pause, ack).await;
 
         Cont::WaitSignal
     }
 
     async fn wait_signal(&mut self) -> Cont {
         loop {
-            let sig = self.config.sig_rx.recv().await.unwrap();
+            let Some(sig) = self.config.sig_rx.recv().await else {
+                return Cont::Drop;
+            };
 
             match self.process_sig(sig) {
                 None => {}
-                Some(k) => return k,
+                Some(cont) => return cont,
             }
         }
     }
 
-    async fn resume(&mut self, k: Option<SigAck>) -> Cont {
-        self.signal_children(InternalSignal::Resume, k).await;
+    async fn resume(&mut self, ack: Option<SigAck>) -> Cont {
+        self.signal_children(InternalSignal::Resume, ack).await;
 
         Cont::Process
     }
@@ -323,10 +327,10 @@ where
             .await;
 
         match res {
-            Err(e) => {
+            Err(err) => {
                 self.config.ctx.child_hdls.clear_poison();
 
-                return Cont::Panic(Escalation::Supervise(panic_msg(e)));
+                return Cont::Panic(Escalation::Supervise(panic_msg(err)));
             }
             Ok((one, rest)) => {
                 let acks: Vec<_> = {
@@ -380,13 +384,13 @@ where
         Cont::Process
     }
 
-    async fn escalate(&mut self, e: Escalation) -> Cont {
+    async fn escalate(&mut self, err: Escalation) -> Cont {
         self.signal_children(InternalSignal::Pause, None).await;
 
         let res = self
             .config
             .parent_hdl
-            .escalate(self.config.ctx.this_hdl.clone(), e);
+            .escalate(self.config.ctx.this_hdl.clone(), err);
 
         if res.is_err() {
             return Cont::Terminate(None);
@@ -395,18 +399,18 @@ where
         Cont::WaitSignal
     }
 
-    async fn restart(mut self, k: Option<SigAck>) -> Lifecycle<A, Args> {
-        self.config.mb_restart_k = k;
+    async fn restart(mut self, ack: Option<SigAck>) -> Lifecycle<A, Args> {
+        self.config.restart_ack = ack;
         self.signal_children(InternalSignal::Terminate, None).await;
 
         let res = AssertUnwindSafe(A::on_restart(&mut self.state))
             .catch_unwind()
             .await;
 
-        if let Err(e) = res {
+        if let Err(err) = res {
             self.config.ctx.child_hdls.clear_poison();
 
-            error!(actor = % self, err = panic_msg(e), "paniced on restart");
+            error!(actor = % self, err = panic_msg(err), "paniced on restart");
         }
 
         Lifecycle::Restarting(self.config)
@@ -415,15 +419,17 @@ where
     async fn drop(&mut self) -> Lifecycle<A, Args> {
         for sig in self.config.sig_rx.drain() {
             match sig {
-                RawSignal::Pause(k)
-                | RawSignal::Resume(k)
-                | RawSignal::Restart(k)
-                | RawSignal::Terminate(k) => {
-                    if let Some(k) = k {
-                        let _ = k.send(());
+                RawSignal::Pause(ack)
+                | RawSignal::Resume(ack)
+                | RawSignal::Restart(ack)
+                | RawSignal::Terminate(ack) => {
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
                     }
                 }
-                s => error!(actor = % self, sig = ? s, "received unexpected signal while dropping"),
+                sig => {
+                    error!(actor = % self, sig = ? sig, "received unexpected signal while dropping")
+                }
             }
         }
 
@@ -431,35 +437,32 @@ where
             .catch_unwind()
             .await;
 
-        if let Err(e) = res {
+        if let Err(err) = res {
             self.config.ctx.child_hdls.clear_poison();
 
-            error!(actor = % self, err = panic_msg(e), "paniced on exit");
+            error!(actor = % self, err = panic_msg(err), "paniced on exit");
         }
 
-        self.config
-            .parent_hdl
-            .raw_send(RawSignal::ChildDropped)
-            .expect("parent lives longer than child");
+        let _ = self.config.parent_hdl.raw_send(RawSignal::ChildDropped);
 
         Lifecycle::Exit
     }
 
-    async fn terminate(&mut self, k: Option<SigAck>) -> Lifecycle<A, Args> {
+    async fn terminate(&mut self, ack: Option<SigAck>) -> Lifecycle<A, Args> {
         self.signal_children(InternalSignal::Terminate, None).await;
 
         let res = AssertUnwindSafe(A::on_exit(&mut self.state, ExitCode::Terminated))
             .catch_unwind()
             .await;
 
-        if let Err(e) = res {
+        if let Err(err) = res {
             self.config.ctx.child_hdls.clear_poison();
 
-            error!(actor = % self, err = panic_msg(e), "paniced on exit");
+            error!(actor = % self, err = panic_msg(err), "paniced on exit");
         }
 
-        if let Some(k) = k {
-            let _ = k.send(());
+        if let Some(ack) = ack {
+            let _ = ack.send(());
         }
 
         Lifecycle::Exit
@@ -468,29 +471,29 @@ where
     fn process_sig(&mut self, sig: RawSignal) -> Option<Cont> {
         match sig {
             #[cfg(feature = "monitor")]
-            RawSignal::Monitor(t) => {
-                self.add_monitor(t);
+            RawSignal::Monitor(upd) => {
+                self.add_monitor(upd);
 
                 None
             }
-            RawSignal::Escalation(c, e) => Some(Cont::Supervise(c, e)),
+            RawSignal::Escalation(hdl, esc) => Some(Cont::Supervise(hdl, esc)),
             RawSignal::ChildDropped => Some(Cont::CleanupChildren),
-            RawSignal::Pause(k) => Some(Cont::Pause(k)),
-            RawSignal::Resume(k) => Some(Cont::Resume(k)),
-            RawSignal::Restart(k) => Some(Cont::Restart(k)),
-            RawSignal::Terminate(k) => Some(Cont::Terminate(k)),
+            RawSignal::Pause(ack) => Some(Cont::Pause(ack)),
+            RawSignal::Resume(ack) => Some(Cont::Resume(ack)),
+            RawSignal::Restart(ack) => Some(Cont::Restart(ack)),
+            RawSignal::Terminate(ack) => Some(Cont::Terminate(ack)),
         }
     }
 
-    async fn process_msg(&mut self, (msg, k): (A::Msg, Continuation)) -> Option<Cont> {
-        let res = AssertUnwindSafe(self.state.process_msg(&self.config.ctx, msg, k))
+    async fn process_msg(&mut self, (msg, cont): (A::Msg, Continuation)) -> Option<Cont> {
+        let res = AssertUnwindSafe(self.state.process_msg(&self.config.ctx, msg, cont))
             .catch_unwind()
             .await;
 
-        if let Err(e) = res {
+        if let Err(err) = res {
             self.config.ctx.child_hdls.clear_poison();
 
-            return Some(Cont::Panic(Escalation::ProcessMsg(panic_msg(e))));
+            return Some(Cont::Panic(Escalation::ProcessMsg(panic_msg(err))));
         }
 
         #[cfg(feature = "monitor")]
@@ -510,7 +513,7 @@ where
     }
 
     #[allow(clippy::needless_pass_by_ref_mut)]
-    async fn signal_children(&mut self, sig: InternalSignal, k: Option<SigAck>) {
+    async fn signal_children(&mut self, sig: InternalSignal, ack: Option<SigAck>) {
         let acks: Vec<_> = {
             let mut hdls = self.config.ctx.child_hdls.lock().unwrap();
             let mut acks = Vec::with_capacity(hdls.len());
@@ -535,8 +538,8 @@ where
             let _ = ack.await;
         }
 
-        if let Some(k) = k {
-            let _ = k.send(());
+        if let Some(ack) = ack {
+            let _ = ack.send(());
         }
     }
 }
@@ -546,7 +549,12 @@ where
     A: Actor,
     Arg: ActorArgs<Actor = A>,
 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}({})", type_name::<A>(), self.config.ctx.this_hdl.id())
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            fmt,
+            "{}({})",
+            type_name::<A>(),
+            self.config.ctx.this_hdl.id()
+        )
     }
 }

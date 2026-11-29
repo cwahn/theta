@@ -153,6 +153,24 @@ export default function theta(options: ThetaPluginOptions): Plugin[] {
           `}`,
         ];
 
+        const sendActors = actorInfos.filter((actor) => actor.messages.length > 0);
+        if (sendActors.length > 0) {
+          lines.push(`import * as __actors from ${JSON.stringify(jsFile)};`);
+          for (const actor of sendActors) {
+            lines.push(
+              `__actors[${JSON.stringify(actor.refName)}].prototype.send = function (msg) {`,
+              `  return {`,
+              `    forget: () => this.__thetaSendForget(msg),`,
+              `    noTimeout: () => this.__thetaSendNoTimeout(msg),`,
+              `    timeoutMillis: (ms) => this.__thetaSendTimeoutMillis(msg, ms),`,
+              `    timeoutSecs: (secs) => this.__thetaSendTimeoutSecs(msg, secs),`,
+              `    timeoutMicros: (us) => this.__thetaSendTimeoutMicros(msg, us),`,
+              `  };`,
+              `};`,
+            );
+          }
+        }
+
         // Per-actor React hook aliases (only when theta-ts is available)
         if (hooksEnabled && actorInfos.length > 0) {
           lines.push(`export { useActorView, useActorRef } from 'theta-ts/react';`);
@@ -179,7 +197,7 @@ export default function theta(options: ThetaPluginOptions): Plugin[] {
         hooksEnabled = false;
       }
 
-      generateTypeDeclaration(projectRoot, pkgDir, moduleName, hooksEnabled ? actorInfos : []);
+      generateTypeDeclaration(projectRoot, pkgDir, moduleName, actorInfos, hooksEnabled);
 
       // In serve mode, watch for .rs changes
       if (server !== undefined) {
@@ -196,7 +214,10 @@ export default function theta(options: ThetaPluginOptions): Plugin[] {
             const umbrellaDir = path.resolve(projectRoot, "node_modules/.theta/umbrella");
             generateUmbrellaCrate(umbrellaDir, entries);
           }
-          generateTypeDeclaration(projectRoot, pkgDir, moduleName, hooksEnabled ? actorInfos : []);
+          actorInfos = parseActors(pkgDir, moduleName);
+          const actorModule = server?.moduleGraph.getModuleById(RESOLVED_VIRTUAL_ID);
+          if (actorModule) server?.moduleGraph.invalidateModule(actorModule);
+          generateTypeDeclaration(projectRoot, pkgDir, moduleName, actorInfos, hooksEnabled);
         }, subCrateSrcDirs);
       }
     },

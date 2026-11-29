@@ -175,7 +175,7 @@ async fn p0_1_terminate_should_pass_exit_code_terminated() {
         was_dropped: was_dropped.clone(),
     });
 
-    let _ = actor.tell(PanicMsg);
+    let _ = actor.send(PanicMsg).forget();
     sleep(Duration::from_millis(300)).await;
 
     assert!(
@@ -206,7 +206,7 @@ async fn p0_3_ask_timeout_should_compile_and_work() {
     let actor = ctx.spawn(TimeoutActor);
 
     let result = actor
-        .ask(AskWithTimeout)
+        .send(AskWithTimeout)
         .timeout(Duration::from_secs(1))
         .await;
     assert_eq!(result.unwrap(), 42);
@@ -223,7 +223,7 @@ async fn p0_4_panic_msg_should_handle_non_string_payloads() {
         exited: exited.clone(),
     });
 
-    let _ = actor.tell(PanicWithInt);
+    let _ = actor.send(PanicWithInt).forget();
     sleep(Duration::from_millis(300)).await;
 
     assert!(
@@ -263,7 +263,7 @@ async fn p1_7_root_escalation_handling_works() {
         was_dropped: Arc::new(AtomicBool::new(false)),
     });
 
-    let _ = actor.tell(PanicMsg);
+    let _ = actor.send(PanicMsg).forget();
     sleep(Duration::from_millis(300)).await;
 
     ctx.terminate().await;
@@ -391,7 +391,7 @@ async fn bug1_init_failure_deadlocks_parent() {
         child_spawned: child_spawned.clone(),
     });
 
-    let _ = parent.tell(SpawnFailChild);
+    let _ = parent.send(SpawnFailChild).forget();
     sleep(Duration::from_millis(500)).await;
 
     assert!(
@@ -399,7 +399,7 @@ async fn bug1_init_failure_deadlocks_parent() {
         "parent should have spawned the child"
     );
 
-    let result = parent.ask(Ping).timeout(Duration::from_secs(2)).await;
+    let result = parent.send(Ping).timeout(Duration::from_secs(2)).await;
 
     assert!(
         result.is_ok(),
@@ -424,7 +424,7 @@ async fn bug2_root_terminate_does_not_wait_for_children() {
         exited: exited.clone(),
     });
 
-    let _ = actor.tell(Noop2);
+    let _ = actor.send(Noop2).forget();
     sleep(Duration::from_millis(100)).await;
 
     ctx.terminate().await;
@@ -454,8 +454,8 @@ async fn bug3_lazy_child_hdls_cleanup() {
         flag: exited2.clone(),
     });
 
-    let _ = actor1.tell(Noop3);
-    let _ = actor2.tell(Noop3);
+    let _ = actor1.send(Noop3).forget();
+    let _ = actor2.send(Noop3).forget();
     sleep(Duration::from_millis(100)).await;
 
     drop(actor1);

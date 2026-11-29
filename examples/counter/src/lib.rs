@@ -1,7 +1,7 @@
 use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
-use theta::prelude::*;
+use theta::prelude::{Actor, ActorArgs, ActorRef, actor};
 
 const COUNTER_UUID: uuid::Uuid = uuid::uuid!("96d9901f-24fc-4d82-8eb8-023153d41074");
 const MANAGER_UUID: uuid::Uuid = uuid::uuid!("f65b84e6-adfe-4d3a-8140-ee55de512070");

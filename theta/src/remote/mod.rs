@@ -1,7 +1,4 @@
-//! Remote actor communication over peer-to-peer networks.
-//!
-//! This module enables distributed actor systems using the [iroh] P2P networking library.
-//! Actors can communicate across network boundaries as if they were local.
+//! Communicate with remote actors over [iroh] peer-to-peer networks.
 //!
 //! [iroh]: https://iroh.computer/
 pub mod base;

@@ -3,7 +3,7 @@
  */
 export interface ActorStreamable<V> {
   readonly id: string;
-  prep(): Promise<V>;
+  prep(): Promise<V | null>;
   initStream(callback: (state: V) => void): Promise<void>;
 }
 

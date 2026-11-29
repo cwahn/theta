@@ -27,19 +27,19 @@ export function useActorView<V, S = V>(
     const value = stream.value;
     if (value === null) return null;
 
-    const sel = selectorRef.current;
-    if (!sel) return value as unknown as S;
+    const select = selectorRef.current;
+    if (!select) return value as unknown as S;
 
     // Same raw value → reuse cached slice (avoids re-running selector).
     if (Object.is(value, prevValueRef.current) && prevSliceRef.current !== null) {
       return prevSliceRef.current;
     }
 
-    const nextSlice = sel(value);
-    const eq = equalityRef.current;
+    const nextSlice = select(value);
+    const equals = equalityRef.current;
 
     // Custom equality: return prev reference so useSyncExternalStore skips re-render.
-    if (eq && prevSliceRef.current !== null && eq(prevSliceRef.current, nextSlice)) {
+    if (equals && prevSliceRef.current !== null && equals(prevSliceRef.current, nextSlice)) {
       prevValueRef.current = value;
       return prevSliceRef.current;
     }

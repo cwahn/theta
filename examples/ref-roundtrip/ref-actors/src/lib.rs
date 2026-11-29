@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use theta::prelude::*;
+use theta::prelude::{Actor, ActorRef, actor};
 use theta_macros::ActorArgs;
 #[cfg(feature = "ts")]
 use theta_macros::TsType;
@@ -142,7 +142,8 @@ impl Actor for Depot {
 
     const _: () = async |msg: Relay| -> String {
         msg.target
-            .ask(Ping)
+            .send(Ping)
+            .no_timeout()
             .await
             .unwrap_or_else(|_| "relay-error".to_string())
     };

@@ -4,9 +4,8 @@
 
 ## Problem
 
-`ActorRef<A>` implements `Serialize`/`Deserialize` via `ActorRefDto`, which requires
-a `PEER` task-local scope.  Calling `serde` outside that scope (e.g., at the JS/WASM
-boundary) **panics at runtime**.
+The original `ActorRef<A>` Serde implementation always used `ActorRefDto`.
+It panicked when called outside a `PEER` task-local scope, including from JS/WASM.
 
 The Encode/Decode approach solved this by removing serde from `ActorRef` entirely,
 but introduced unacceptable UX ceremony: new traits, `#[derive(Data)]` on user types
@@ -19,13 +18,14 @@ Use `PEER.try_get()` as a mode discriminator inside the existing serde impls:
 | `PEER.try_get()` | Context | Serialize | Deserialize |
 |---|---|---|---|
 | `Some(peer)` | Network (remote handler) | `ActorRefDto` (existing logic, unchanged) | Full resolution via `ActorRefDto` (existing logic, unchanged) |
-| `None` | Outside network scope | `self.id().serialize(serializer)` | Local lookup by `ActorId` |
+| `None` | Outside network scope, except `wasm32 + ts` | Serialize `ActorId` | Local lookup by `ActorId` |
+| `None` | `wasm32 + ts`, with `remote` enabled | Preserve the JS actor-ref wrapper | Extract the inner actor ref from the wrapper |
 
 ### Why this works
 
-- **Network handlers** always run inside `PEER.scope()` — the `Some` arm fires, producing identical wire bytes.
-- **JS/WASM boundary** (future ts-integration) runs without `PEER.scope()` — the `None` arm fires, enabling platform-specific fallback.
-- On **wasm32 + ts**, the `None` arm will be replaced by `serde_wasm_bindgen::preserve` (opaque JsValue passthrough). This is the ts-integration phase, not implemented here.
+- **Network serialization** uses `PEER.scope()` or `PEER.sync_scope()` to select the DTO path. Some framework call sites use the DTO directly.
+- **JS/WASM conversion** clears the scope before calling Serde. On `wasm32 + ts`, the fallback uses `serde_wasm_bindgen::preserve`. See [TypeScript integration](ts-integration.md).
+- With `remote` disabled, `ActorRef` does not implement Serde.
 
 ### Hot-path cost
 
@@ -33,29 +33,21 @@ Zero. One well-predicted branch (`Some` in network path, `None` at JS boundary) 
 
 ### Wire compatibility
 
-100%. The `Some` arm produces identical `ActorRefDto` — no format change.
+The `ActorRefDto` encoding is unchanged. This does not imply compatibility with
+alpha.56 for forwarding or monitoring: those operations use different frames.
 
 ## Implementation
 
 ### 1. `try_get()` on `compat_task_local!`
 
-New method on both platform variants. Returns `Option<$ty>` instead of panicking.
-
-**tokio** (native):
-```rust
-pub fn try_get() -> Option<$ty> {
-    $name.try_with(|v| v.clone()).ok()
-}
-```
-
-**wasm_browser**:
-```rust
-pub fn try_get(&self) -> Option<$ty> {
-    Self::INNER.with(|cell| cell.borrow().clone())
-}
-```
+Both native and browser WASM use a Tokio task-local `Option<Peer>`.
+`try_get()` returns a clone of the current peer, or `None` if it is unset or
+explicitly cleared. Async scopes restore the previous value between polls.
 
 ### 2. Updated `impl Serialize for ActorRef<A>`
+
+The following Serde snippets show the actor-ID fallback; the `wasm32 + ts`
+implementation uses the JS wrapper instead.
 
 ```rust
 impl<A: Actor> Serialize for ActorRef<A> {
@@ -98,6 +90,6 @@ impl<'de, A: Actor> Deserialize<'de> for ActorRef<A> {
 | G1 | `PEER.try_get()` is the sole mode discriminator — no new traits, no new derives |
 | G2 | `None` serialize fallback: `ActorId` (sufficient for local-only contexts) |
 | G3 | `None` deserialize fallback: local lookup by `ActorId` (error if not found) |
-| G4 | Future wasm32+ts: `None` arm replaced by preserve-based path (ts-integration phase) |
+| G4 | With `remote` and `wasm32 + ts`, the `None` arm uses the preserve path |
 | G5 | Existing `From<&ActorRef<A>> for ActorRefDto` and `TryFrom<ActorRefDto>` unchanged — only called when PEER is present |
-| G6 | All existing network tests unaffected — they run inside `PEER.scope()` |
+| G6 | The DTO path is unchanged; forwarding and monitoring compatibility is separate |

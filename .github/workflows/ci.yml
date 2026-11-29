@@ -12,6 +12,28 @@ env:
   RUSTFLAGS: -Dwarnings
 
 jobs:
+  prelude-exports:
+    name: Prelude Export Parity (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - mode: local
+            args: ''
+          - mode: bridge-remote
+            args: '--features remote'
+          - mode: unified-remote
+            args: '--features theta/remote'
+          - mode: unified-persistence
+            args: '--features theta/persistence'
+          - mode: unified-remote-and-persistence
+            args: '--features theta/remote,theta/persistence'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p theta-ts --no-default-features ${{ matrix.args }}
+
   check:
     name: Cargo Check
     runs-on: ubuntu-latest

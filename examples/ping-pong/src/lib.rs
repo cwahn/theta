@@ -1,9 +1,9 @@
 use iroh::PublicKey;
 use serde::{Deserialize, Serialize};
-use theta::prelude::*;
+use theta::prelude::{Actor, ActorArgs, actor};
 use tracing::info;
 
-const PING_PONG_UUID: uuid::Uuid = uuid::uuid!("f68fe56f-8aa9-4f90-8af8-591a06e2818a");
+const PING_PONG_UUID: uuid::Uuid = uuid::uuid!("f68fe56f8aa94f908af8591a06e2818a");
 
 #[derive(Debug, Clone, ActorArgs)]
 pub struct PingPong;

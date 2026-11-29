@@ -1,60 +1,66 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::OnceLock,
-};
+use std::path::PathBuf;
 
-use crate::persistence::persistent_actor::PersistentStorage;
+use tokio::fs::{File, create_dir_all, read, remove_file, rename, write};
+use tracing::{debug, info};
+use uuid::Uuid;
 
-/// Cached project data directory path for local filesystem storage.
-static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+use crate::{actor::ActorId, persistence::PersistentStorage};
 
-/// Local filesystem storage backend for actor persistence.
-pub struct LocalFs;
+/// Stores snapshots in a caller-provided directory, isolated per instance.
+pub struct ProjectDirStorage {
+    root: PathBuf,
+}
 
-impl LocalFs {
-    /// Initialize the local filesystem storage with the given path.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called more than once (storage path is already initialized).
-    pub fn init(path: &Path) {
-        DATA_DIR
-            .set(path.to_path_buf())
-            .expect("Failed to set project directory");
+impl ProjectDirStorage {
+    #[must_use]
+    pub fn new(root: PathBuf) -> Self {
+        info!(dir = % root.display(), "initialized project dir storage");
+
+        Self { root }
     }
 
-    /// Get the initialized storage path.
-    ///
-    /// # Panics
-    ///
-    /// Panics if [`LocalFs::init`] has not been called.
-    pub fn inst() -> &'static PathBuf {
-        DATA_DIR
-            .get()
-            .expect("ProjectDir should be initialized before accessing it")
-    }
+    fn snapshot_path(&self, id: &ActorId) -> PathBuf {
+        let mut path = self.root.clone();
 
-    fn path(id: crate::actor::ActorId) -> std::path::PathBuf {
-        Self::inst().join(format!("{id}"))
+        path.push(id.to_string());
+
+        path
     }
 }
 
-impl PersistentStorage for LocalFs {
-    async fn try_read(&self, id: crate::actor::ActorId) -> Result<Vec<u8>, anyhow::Error> {
-        Ok(tokio::fs::read(Self::path(id)).await?)
+impl PersistentStorage for ProjectDirStorage {
+    async fn try_read(&self, id: ActorId) -> Result<Vec<u8>, anyhow::Error> {
+        let path = self.snapshot_path(&id);
+
+        Ok(read(&path).await?)
     }
 
-    async fn try_write(
-        &self,
-        id: crate::actor::ActorId,
-        bytes: Vec<u8>,
-    ) -> Result<(), anyhow::Error> {
-        let path = Self::path(id);
+    async fn try_write(&self, id: ActorId, bytes: Vec<u8>) -> Result<(), anyhow::Error> {
+        let path = self.snapshot_path(&id);
+        let parent = path.parent().unwrap_or(&self.root);
 
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+        create_dir_all(parent).await?;
+
+        let tmp_path = parent.join(format!(".{id}.{}.tmp", Uuid::new_v4()));
+        let result = async {
+            write(&tmp_path, bytes).await?;
+
+            let file = File::options().write(true).open(&tmp_path).await?;
+
+            file.sync_all().await?;
+            drop(file);
+            debug!(path = % path.display(), %id, "writing actor snapshot");
+
+            rename(&tmp_path, &path).await
+        }
+        .await;
+
+        if let Err(err) = result {
+            let _ = remove_file(&tmp_path).await;
+
+            return Err(err.into());
         }
 
-        Ok(tokio::fs::write(&path, bytes).await?)
+        Ok(())
     }
 }

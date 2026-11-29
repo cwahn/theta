@@ -1,8 +1,9 @@
 use std::str::FromStr;
+use std::time::Duration;
 
 use iroh::{Endpoint, PublicKey, dns::DnsResolver, endpoint::presets};
 use serde::{Deserialize, Serialize};
-use theta::prelude::*;
+use theta::prelude::{Actor, ActorArgs, ActorRef, RootContext, actor};
 use tracing::{error, info};
 use tracing_subscriber::fmt::time::ChronoLocal;
 use url::Url;
@@ -29,7 +30,7 @@ impl Actor for ForwardPingPong {
             msg.source
         );
 
-        tokio::time::sleep(tokio::time::Duration::from_millis(750)).await;
+        tokio::time::sleep(Duration::from_millis(750)).await;
 
         info!("sending pong back to {}", msg.source);
 
@@ -118,7 +119,7 @@ async fn main() -> anyhow::Result<()> {
 
     info!("starting forward ping cycle every 2 seconds. Press Ctrl-C to stop.");
 
-    let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
 
     loop {
         interval.tick().await;
@@ -133,7 +134,11 @@ async fn main() -> anyhow::Result<()> {
             other_forward_ping_pong.id()
         );
 
-        if let Err(err) = other_forward_ping_pong.forward(ping, forward_ping_pong.clone()) {
+        if let Err(err) = other_forward_ping_pong
+            .send(ping)
+            .forward(forward_ping_pong.clone())
+            .forget()
+        {
             error!(msg = ? err.0, % err, "failed to forward ping");
         }
     }

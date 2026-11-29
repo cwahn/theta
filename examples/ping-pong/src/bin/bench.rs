@@ -4,7 +4,7 @@ use std::{str::FromStr, time::Instant};
 
 use iroh::{Endpoint, PublicKey, dns::DnsResolver, endpoint::presets};
 use ping_pong::{Ping, PingPong};
-use theta::prelude::*;
+use theta::prelude::{ActorRef, RootContext};
 use tracing_subscriber::{EnvFilter, fmt};
 use url::Url;
 
@@ -19,10 +19,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
     println!("Initializing RootContext...");
 
-    let dns = DnsResolver::with_nameserver("8.8.8.8:53".parse().unwrap());
+    let resolver = DnsResolver::with_nameserver("8.8.8.8:53".parse().unwrap());
     let endpoint = Endpoint::builder(presets::N0)
         .alpns(vec![b"theta".to_vec()])
-        .dns_resolver(dns)
+        .dns_resolver(resolver)
         .bind()
         .await?;
     let ctx = RootContext::init(endpoint);
@@ -82,12 +82,12 @@ async fn main() -> anyhow::Result<()> {
 
     let mut latencies = Vec::with_capacity(BENCHMARK_ITERATIONS);
 
-    let ping = Ping { source: public_key };
+    let request = Ping { source: public_key };
 
     println!("Warming up with {WARMUP_ITERATIONS} requests...");
 
     for _ in 0..WARMUP_ITERATIONS {
-        let _ = other_ping_pong.ask(ping.clone()).await;
+        let _ = other_ping_pong.send(request.clone()).no_timeout().await;
     }
 
     println!("Warmup done");
@@ -98,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
     for _ in 0..BENCHMARK_ITERATIONS {
         let start = Instant::now();
 
-        match other_ping_pong.ask(ping.clone()).await {
+        match other_ping_pong.send(request.clone()).no_timeout().await {
             Ok(_pong) => {
                 latencies.push(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
             }

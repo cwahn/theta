@@ -8,28 +8,18 @@ export interface ActorInfo {
   refName: string;
   /** View type name, e.g. "ChatRoomView" */
   viewName: string;
+  messages: { name: string; payloadType: string; returnType: string }[];
 }
 
 /**
  * Parse actor information from the wasm-pack generated `.d.ts` file.
- * Detects actors by matching `export interface XxxRef { ... prep(): Promise<XxxView> ... }`.
+ * Reads the metadata emitted with each actor's wasm-bindgen declarations.
  */
 export function parseActors(pkgDir: string, moduleName: string): ActorInfo[] {
   const dtsPath = path.join(pkgDir, `${moduleName}.d.ts`);
   if (!fs.existsSync(dtsPath)) return [];
 
   const content = fs.readFileSync(dtsPath, "utf-8");
-  const actors: ActorInfo[] = [];
-  const pattern = /export interface (\w+)Ref \{[\s\S]*?prep\(\): Promise<(\w+)>/g;
-
-  let match;
-  while ((match = pattern.exec(content)) !== null) {
-    actors.push({
-      name: match[1],
-      refName: match[1] + "Ref",
-      viewName: match[2],
-    });
-  }
-
-  return actors;
+  return Array.from(content.matchAll(/^\s*\/\/ @theta-actor (\{.*\})\s*$/gm),
+    (match) => JSON.parse(match[1]) as ActorInfo);
 }

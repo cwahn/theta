@@ -12,11 +12,13 @@ use iroh::{
     endpoint::{QuicTransportConfig, VarInt, presets},
 };
 use sysinfo::{System, get_current_pid};
-use theta::prelude::*;
+use theta::prelude::{ActorRef, RootContext};
 use theta_c1m_bench::{GetWorkers, Manager, Ping, Worker};
 use tracing::info;
 use tracing_chrome::ChromeLayerBuilder;
-use tracing_subscriber::{fmt::time::ChronoLocal, prelude::*};
+use tracing_subscriber::{
+    Layer, fmt::time::ChronoLocal, layer::SubscriberExt, util::SubscriberInitExt,
+};
 use url::Url;
 
 fn memory_usage_mb() -> f64 {
@@ -107,9 +109,9 @@ async fn main() -> anyhow::Result<()> {
         .max_concurrent_uni_streams(VarInt::from_u32(max_streams))
         .max_concurrent_bidi_streams(VarInt::from_u32(max_streams))
         .build();
-    let dns = DnsResolver::with_nameserver("8.8.8.8:53".parse().unwrap());
+    let resolver = DnsResolver::with_nameserver("8.8.8.8:53".parse().unwrap());
     let endpoint = Endpoint::builder(presets::N0)
-        .dns_resolver(dns)
+        .dns_resolver(resolver)
         .transport_config(transport_config)
         .alpns(vec![b"theta".to_vec()])
         .bind()
@@ -121,12 +123,12 @@ async fn main() -> anyhow::Result<()> {
     println!("  C1M Profiling Benchmark");
     println!("{separator}");
 
-    let url = Url::parse(&format!("iroh://manager@{host_pk}"))?;
+    let manager_url = Url::parse(&format!("iroh://manager@{host_pk}"))?;
 
-    info!("looking up manager at {url}");
+    info!("looking up manager at {manager_url}");
 
     let t_lookup = Instant::now();
-    let manager = ActorRef::<Manager>::lookup(&url).await?;
+    let manager = ActorRef::<Manager>::lookup(&manager_url).await?;
     let lookup_dur = t_lookup.elapsed();
 
     println!("\n[1. Manager Lookup]");
@@ -135,25 +137,25 @@ async fn main() -> anyhow::Result<()> {
     let mem_before_workers = memory_usage_mb();
     let t_get = Instant::now();
     let workers: Vec<ActorRef<Worker>> = manager
-        .ask(GetWorkers)
+        .send(GetWorkers)
         .timeout(Duration::from_mins(2))
         .await?;
     let get_dur = t_get.elapsed();
-    let n = workers.len();
+    let worker_count = workers.len();
     let mem_after_workers = memory_usage_mb();
 
     println!("\n[2. GetWorkers]");
-    println!("  Count: {n}");
+    println!("  Count: {worker_count}");
     println!("  Duration: {get_dur:?}");
     println!(
         "  Memory: {mem_before_workers:.1} -> {mem_after_workers:.1} MB (+{:.1} MB)",
         mem_after_workers - mem_before_workers
     );
 
-    if n > 0 {
+    if worker_count > 0 {
         println!(
             "  Per-ref memory: ~{:.2} KB",
-            (mem_after_workers - mem_before_workers) * 1024.0 / n as f64
+            (mem_after_workers - mem_before_workers) * 1024.0 / worker_count as f64
         );
     }
 
@@ -163,11 +165,11 @@ async fn main() -> anyhow::Result<()> {
         let t_warm = Instant::now();
 
         for worker in &workers {
-            let _ = worker.tell(Ping);
+            let _ = worker.send(Ping).forget();
         }
 
         println!(
-            "  Sent {n} tell(Ping) to trigger lazy stream opening in {:.1}ms",
+            "  Sent {worker_count} tell(Ping) to trigger lazy stream opening in {:.1}ms",
             t_warm.elapsed().as_secs_f64() * 1000.0
         );
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -175,14 +177,14 @@ async fn main() -> anyhow::Result<()> {
 
     println!("\n[3. Warmup]");
 
-    let warmup_count = 10.min(n);
+    let warmup_count = 10.min(worker_count);
 
     let mut warmup_hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3).unwrap();
 
     for (i, worker) in workers.iter().enumerate().take(warmup_count) {
         let t = Instant::now();
 
-        match worker.ask(Ping).timeout(Duration::from_secs(30)).await {
+        match worker.send(Ping).timeout(Duration::from_secs(30)).await {
             Ok(_) => {
                 let us = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
                 let _ = warmup_hist.record(us);
@@ -194,8 +196,8 @@ async fn main() -> anyhow::Result<()> {
     print_histogram("Warmup latency", &warmup_hist);
     println!("\n[4. Sequential Ask (sampled latency distribution)]");
 
-    let seq_sample = sample_size.min(n);
-    let step = n.checked_div(seq_sample).unwrap_or(1);
+    let seq_sample = sample_size.min(worker_count);
+    let stride = worker_count.checked_div(seq_sample).unwrap_or(1);
 
     let mut seq_hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3).unwrap();
     let mut seq_fail = 0usize;
@@ -203,11 +205,11 @@ async fn main() -> anyhow::Result<()> {
     let t_seq = Instant::now();
 
     for i in 0..seq_sample {
-        let idx = i * step;
+        let idx = i * stride;
         let t = Instant::now();
 
         match workers[idx]
-            .ask(Ping)
+            .send(Ping)
             .timeout(Duration::from_secs(10))
             .await
         {
@@ -222,7 +224,7 @@ async fn main() -> anyhow::Result<()> {
     let seq_dur = t_seq.elapsed();
     let seq_success = seq_sample - seq_fail;
 
-    println!("  Sample: {seq_success}/{seq_sample} workers (step={step}, {seq_fail} failures)");
+    println!("  Sample: {seq_success}/{seq_sample} workers (step={stride}, {seq_fail} failures)");
     println!("  Total time: {seq_dur:?}");
 
     if seq_success > 0 {
@@ -238,7 +240,9 @@ async fn main() -> anyhow::Result<()> {
     let batch_size = 100;
     let num_batches = (seq_sample / batch_size).min(20);
 
-    if num_batches >= 2 {
+    if num_batches < 2 {
+        println!("  (too few samples for batch analysis)");
+    } else {
         let mut batch_means = Vec::new();
         let mut batch_p99s = Vec::new();
 
@@ -246,16 +250,16 @@ async fn main() -> anyhow::Result<()> {
             let mut batch_hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3).unwrap();
 
             for j in 0..batch_size {
-                let idx = (b * batch_size + j) * step;
+                let idx = (b * batch_size + j) * stride;
 
-                if idx >= n {
+                if idx >= worker_count {
                     break;
                 }
 
                 let t = Instant::now();
 
                 if workers[idx]
-                    .ask(Ping)
+                    .send(Ping)
                     .timeout(Duration::from_secs(10))
                     .await
                     .is_err()
@@ -325,17 +329,15 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
         }
-    } else {
-        println!("  (too few samples for batch analysis)");
     }
 
     println!();
     println!("\n[6. Concurrent Ask - Wave Analysis]");
 
-    let wave_sizes = [100, 1000, 5000, 10000, 50_000, 100_000, n];
+    let wave_sizes = [100, 1000, 5000, 10000, 50_000, 100_000, worker_count];
 
     for &wave_n in &wave_sizes {
-        if wave_n > n {
+        if wave_n > worker_count {
             continue;
         }
 
@@ -356,7 +358,7 @@ async fn main() -> anyhow::Result<()> {
 
             handles.push(tokio::spawn(async move {
                 let t = Instant::now();
-                let result = worker.ask(Ping).timeout(Duration::from_mins(1)).await;
+                let result = worker.send(Ping).timeout(Duration::from_mins(1)).await;
                 let us = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
 
                 if result.is_ok() {
@@ -403,10 +405,10 @@ async fn main() -> anyhow::Result<()> {
 
     println!("\n[7. Tell Throughput]");
 
-    let tell_batch_sizes = [1000, 10000, 50_000, 100_000, n];
+    let tell_batch_sizes = [1000, 10000, 50_000, 100_000, worker_count];
 
     for &tn in &tell_batch_sizes {
-        if tn > n {
+        if tn > worker_count {
             continue;
         }
 
@@ -419,7 +421,7 @@ async fn main() -> anyhow::Result<()> {
         let mut ok = 0usize;
 
         for worker in workers.iter().take(tn) {
-            if worker.tell(Ping).is_ok() {
+            if worker.send(Ping).forget().is_ok() {
                 ok += 1;
             }
         }
@@ -440,10 +442,10 @@ async fn main() -> anyhow::Result<()> {
     println!("  Final:          {mem_final:.1} MB");
     println!("  Total growth:   {:.1} MB", mem_final - mem_before_workers);
 
-    if n > 0 {
+    if worker_count > 0 {
         println!(
             "  Per-actor overhead: ~{:.2} KB",
-            (mem_final - mem_before_workers) * 1024.0 / n as f64
+            (mem_final - mem_before_workers) * 1024.0 / worker_count as f64
         );
     }
 

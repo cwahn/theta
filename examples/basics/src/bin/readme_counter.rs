@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use theta::prelude::*;
+use theta::prelude::{Actor, ActorArgs, RootContext, actor};
 
 const COUNTER_UUID: uuid::Uuid = uuid::uuid!("96d9901f-24fc-4d82-8eb8-023153d41074");
 
@@ -26,9 +26,9 @@ struct Counter {
 async fn main() -> anyhow::Result<()> {
     let ctx = RootContext::init_local();
     let counter = ctx.spawn(Counter { value: 0 });
-    let _ = counter.tell(5);
+    let _ = counter.send(5).forget();
     let current = counter
-        .ask(GetValue)
+        .send(GetValue)
         .timeout(Duration::from_secs(1))
         .await?;
 

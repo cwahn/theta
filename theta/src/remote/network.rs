@@ -4,23 +4,21 @@ use bytes::Bytes;
 use futures::{
     FutureExt,
     future::{BoxFuture, Shared},
-    lock::Mutex,
 };
 use iroh::{
     Endpoint, EndpointAddr, PublicKey,
-    endpoint::ConnectError,
-    endpoint::ConnectingError,
-    endpoint::ConnectionError,
-    endpoint::ReadExactError,
-    endpoint::WriteError,
-    endpoint::{Connection, RecvStream, SendStream},
+    endpoint::{
+        ConnectError, ConnectingError, Connection, ConnectionError, ReadExactError, RecvStream,
+        SendStream, TransportAddrInfo, VarInt, WriteError,
+    },
 };
 use thiserror::Error;
 
 use crate::compat;
 
+const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+
 pub(crate) trait SendFrameExt {
-    #[allow(dead_code)]
     async fn send_frame(&mut self, data: Vec<u8>) -> Result<(), NetworkError>;
 }
 
@@ -28,7 +26,6 @@ pub(crate) trait RecvFrameExt {
     async fn recv_frame_into(&mut self, buf: &mut Vec<u8>) -> Result<(), NetworkError>;
 }
 
-/// Errors that can occur during network operations.
 #[derive(Debug, Clone, Error)]
 pub enum NetworkError {
     #[error(transparent)]
@@ -49,19 +46,39 @@ pub enum NetworkError {
     FrameTooLarge { size: usize, max: usize },
 }
 
+pub(crate) struct Network {
+    pub(crate) endpoint: Endpoint,
+}
+
+pub(crate) struct PreparedConn {
+    inner: Shared<BoxFuture<'static, Result<PreparedConnInner, NetworkError>>>,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedConnInner {
+    conn: Connection,
+}
+
 impl SendFrameExt for SendStream {
-    #[inline]
     async fn send_frame(&mut self, data: Vec<u8>) -> Result<(), NetworkError> {
+        if data.len() > MAX_FRAME_SIZE {
+            return Err(NetworkError::FrameTooLarge {
+                size: data.len(),
+                max: MAX_FRAME_SIZE,
+            });
+        }
+
         let Ok(len) = u32::try_from(data.len()) else {
             return Err(NetworkError::FrameTooLarge {
                 size: data.len(),
-                max: u32::MAX as usize,
+                max: MAX_FRAME_SIZE,
             });
         };
-        let len_bytes = Bytes::copy_from_slice(&len.to_be_bytes());
-        let data_bytes = Bytes::from(data);
 
-        self.write_all_chunks(&mut [len_bytes, data_bytes])
+        let header = Bytes::copy_from_slice(&len.to_be_bytes());
+        let payload = Bytes::from(data);
+
+        self.write_all_chunks(&mut [header, payload])
             .await
             .map_err(|e| NetworkError::WriteError(Arc::new(e)))?;
 
@@ -70,7 +87,6 @@ impl SendFrameExt for SendStream {
 }
 
 impl RecvFrameExt for RecvStream {
-    #[inline]
     async fn recv_frame_into(&mut self, buf: &mut Vec<u8>) -> Result<(), NetworkError> {
         let mut len_buf = [0u8; 4];
 
@@ -80,6 +96,13 @@ impl RecvFrameExt for RecvStream {
 
         let len = u32::from_be_bytes(len_buf) as usize;
 
+        if len > MAX_FRAME_SIZE {
+            return Err(NetworkError::FrameTooLarge {
+                size: len,
+                max: MAX_FRAME_SIZE,
+            });
+        }
+
         buf.resize(len, 0);
         self.read_exact(buf)
             .await
@@ -87,17 +110,6 @@ impl RecvFrameExt for RecvStream {
 
         Ok(())
     }
-}
-
-/// IROH-based networking backend for remote actor communication.
-#[derive(Debug, Clone)]
-pub(crate) struct Network {
-    pub(crate) endpoint: Endpoint,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct PreparedConn {
-    inner: Shared<BoxFuture<'static, Result<PreparedConnInner, NetworkError>>>,
 }
 
 impl Network {
@@ -124,51 +136,43 @@ impl Network {
             return Err(NetworkError::PeerClosedWhileAccepting);
         };
 
-        let accepting = incoming
+        let pending = incoming
             .accept()
             .map_err(|e| NetworkError::ConnectionError(Arc::new(e)))?;
 
-        let conn = match accepting.await {
-            Err(e) => return Err(NetworkError::ConnectingError(Arc::new(e))),
+        let conn = match pending.await {
+            Err(err) => return Err(NetworkError::ConnectingError(Arc::new(err))),
             Ok(conn) => conn,
         };
 
-        let public_key = conn.remote_id();
+        let pubkey = conn.remote_id();
 
-        Ok((public_key, conn))
+        Ok((pubkey, conn))
     }
 
-    pub(crate) fn connect_and_prepare(&self, public_key: PublicKey) -> PreparedConn {
+    pub(crate) fn connect_and_prepare(&self, pubkey: PublicKey) -> PreparedConn {
         let this = self.clone();
         let fut = async move {
             let addr = match this
                 .endpoint
-                .remote_info(public_key)
+                .remote_info(pubkey)
                 .await
-                .filter(|info| info.addrs().next().is_some())
+                .filter(|i| i.addrs().next().is_some())
             {
                 Some(info) => {
-                    let id = info.id();
+                    let key = info.id();
 
                     EndpointAddr::from_parts(
-                        id,
-                        info.into_addrs()
-                            .map(iroh::endpoint::TransportAddrInfo::into_addr),
+                        key,
+                        info.into_addrs().map(TransportAddrInfo::into_addr),
                     )
                 }
-                None => Self::addr_with_relay_fallback(&this.endpoint, public_key).await,
+                None => Self::addr_with_relay_fallback(&this.endpoint, pubkey).await,
             };
 
             let conn = this.connect(addr).await?;
-            let control_tx = conn
-                .open_uni()
-                .await
-                .map_err(|e| NetworkError::ConnectionError(Arc::new(e)))?;
 
-            Ok(PreparedConnInner {
-                conn,
-                control_tx: Arc::new(Mutex::new(control_tx)),
-            })
+            Ok(PreparedConnInner { conn })
         };
 
         PreparedConn {
@@ -176,18 +180,28 @@ impl Network {
         }
     }
 
-    /// Constructs an [`EndpointAddr`] with our relay URL as a routing hint.
-    /// iroh will connect through relay immediately, then QNT upgrades to
-    /// direct UDP once holepunching succeeds.
-    /// Falls back to pubkey-only addressing if relay isn't ready within 5 s.
-    async fn addr_with_relay_fallback(endpoint: &Endpoint, public_key: PublicKey) -> EndpointAddr {
+    pub(crate) async fn accept_and_prepare(
+        &self,
+    ) -> Result<(PublicKey, PreparedConn), NetworkError> {
+        let (pubkey, conn) = self.accept().await?;
+        let fut = async move { Ok(PreparedConnInner { conn }) };
+
+        Ok((
+            pubkey,
+            PreparedConn {
+                inner: fut.boxed().shared(),
+            },
+        ))
+    }
+
+    async fn addr_with_relay_fallback(endpoint: &Endpoint, pubkey: PublicKey) -> EndpointAddr {
         if compat::timeout(std::time::Duration::from_secs(5), endpoint.online())
             .await
             .is_err()
         {
             tracing::warn!("relay not ready within 5 s, connecting without relay hint");
 
-            return EndpointAddr::from(public_key);
+            return EndpointAddr::from(pubkey);
         }
 
         let mut addrs = endpoint.addr().addrs;
@@ -195,55 +209,14 @@ impl Network {
         addrs.retain(iroh::TransportAddr::is_relay);
 
         if addrs.is_empty() {
-            EndpointAddr::from(public_key)
+            EndpointAddr::from(pubkey)
         } else {
-            EndpointAddr::from_parts(public_key, addrs)
+            EndpointAddr::from_parts(pubkey, addrs)
         }
-    }
-
-    pub(crate) async fn accept_and_prepare(
-        &self,
-    ) -> Result<(PublicKey, PreparedConn), NetworkError> {
-        let (public_key, conn) = self.accept().await?;
-        let control_tx = conn
-            .open_uni()
-            .await
-            .map_err(|e| NetworkError::ConnectionError(Arc::new(e)))?;
-        let fut = async move {
-            Ok(PreparedConnInner {
-                conn,
-                control_tx: Arc::new(Mutex::new(control_tx)),
-            })
-        };
-
-        Ok((
-            public_key,
-            PreparedConn {
-                inner: fut.boxed().shared(),
-            },
-        ))
     }
 }
 
 impl PreparedConn {
-    pub(crate) async fn send_control_frame(&self, data: Vec<u8>) -> Result<(), NetworkError> {
-        let inner = self.get().await?;
-
-        let mut guard = inner.control_tx.lock().await;
-
-        guard.send_frame(data).await
-    }
-
-    pub(crate) async fn control_rx(&self) -> Result<RecvStream, NetworkError> {
-        let inner = self.get().await?;
-
-        inner
-            .conn
-            .accept_uni()
-            .await
-            .map_err(|e| NetworkError::ConnectionError(Arc::new(e)))
-    }
-
     pub(crate) async fn open_bi(&self) -> Result<(SendStream, RecvStream), NetworkError> {
         let inner = self.get().await?;
 
@@ -264,16 +237,12 @@ impl PreparedConn {
             .map_err(|e| NetworkError::ConnectionError(Arc::new(e)))
     }
 
-    /// Close the underlying QUIC connection (if established).
-    /// Fires and forgets — spawns a task that resolves the inner future and closes.
     pub(crate) fn close(&self, reason: &'static [u8]) {
         let inner = self.inner.clone();
 
         compat::spawn(async move {
             if let Ok(inner) = inner.await {
-                inner
-                    .conn
-                    .close(iroh::endpoint::VarInt::from_u32(0), reason);
+                inner.conn.close(VarInt::from_u32(0), reason);
             }
         });
     }
@@ -283,8 +252,32 @@ impl PreparedConn {
     }
 }
 
-#[derive(Debug, Clone)]
-struct PreparedConnInner {
-    conn: Connection,
-    control_tx: Arc<Mutex<SendStream>>,
+impl Clone for Network {
+    fn clone(&self) -> Self {
+        Self {
+            endpoint: self.endpoint.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Network {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("Network")
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
+}
+
+impl Clone for PreparedConn {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for PreparedConn {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("PreparedConn").finish()
+    }
 }

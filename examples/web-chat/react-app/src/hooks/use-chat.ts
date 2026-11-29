@@ -62,7 +62,7 @@ export function useChat() {
       bindChatManager("manager", mgr);
       setManagerRef(mgr);
       // ask returns confirmation + ref for auto-select.
-      const info: RoomInfo = await mgr.ask({ CreateRoom: { name: "general" } });
+      const info: RoomInfo = await mgr.send({ CreateRoom: { name: "general" } }).noTimeout();
       setRoomRef(info.room);
       setRole("host");
       setStatus("connected");
@@ -90,7 +90,7 @@ export function useChat() {
   const createRoom = useCallback(async (name: string) => {
     if (!managerRef) return;
     try {
-      const info: RoomInfo = await managerRef.ask({ CreateRoom: { name } });
+      const info: RoomInfo = await managerRef.send({ CreateRoom: { name } }).noTimeout();
       setRoomRef(info.room);
     } catch (e) {
       setError(String(e));
@@ -102,7 +102,7 @@ export function useChat() {
   }, []);
 
   const sendMessage = useCallback((author: string, text: string) => {
-    roomRef?.tell({ SendMessage: { author, text } });
+    roomRef?.send({ SendMessage: { author, text } }).forget();
   }, [roomRef]);
 
   return {

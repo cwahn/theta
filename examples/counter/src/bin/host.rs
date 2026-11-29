@@ -1,6 +1,6 @@
 use counter::{Counter, Manager};
 use iroh::{Endpoint, dns::DnsResolver, endpoint::presets};
-use theta::prelude::*;
+use theta::prelude::RootContext;
 use tracing::info;
 use tracing_subscriber::fmt::time::ChronoLocal;
 

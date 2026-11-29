@@ -1,15 +1,11 @@
-//! Logging macros for conditional tracing support.
-//!
-//! These proc macros generate macro_rules! definitions that conditionally
-//! use the tracing crate when the "tracing" feature is enabled.
+//! Generate logging macros that use `tracing` when its feature is enabled.
 use proc_macro::TokenStream;
 use quote::quote;
 
-/// Generate logging macros that conditionally use tracing.
-/// This is a function-like macro that generates all logging macros at once.
+/// Generate all conditional tracing macros in one invocation.
 #[proc_macro]
 pub fn generate_logging_macros(_input: TokenStream) -> TokenStream {
-    let tokens = quote! {
+    let toks = quote! {
         macro_rules! trace { ($($arg : tt)*) => { ::theta::__private::tracing::trace!($($arg)*) }; }
         macro_rules! debug { ($($arg : tt)*) => { ::theta::__private::tracing::debug!($($arg)*) }; }
         macro_rules! info { ($($arg : tt)*) => { ::theta::__private::tracing::info!($($arg)*) }; }
@@ -19,5 +15,5 @@ pub fn generate_logging_macros(_input: TokenStream) -> TokenStream {
         pub (crate) use error;
     };
 
-    tokens.into()
+    toks.into()
 }

@@ -8,12 +8,13 @@ use std::{
 
 use iroh::{Endpoint, PublicKey, SecretKey, dns::DnsResolver, endpoint::presets};
 use serde::{Deserialize, Serialize};
-use theta::prelude::*;
+use theta::prelude::{Actor, ActorArgs, ActorRef, RootContext, actor};
+use tokio::sync::watch;
 use tracing::{error, info};
 use tracing_subscriber::fmt::time::ChronoLocal;
 use url::Url;
 
-const PING_PONG_UUID: uuid::Uuid = uuid::uuid!("f68fe56f-8aa9-4f90-8af8-591a06e2818a");
+const PING_PONG_UUID: uuid::Uuid = uuid::uuid!("f68fe56f8aa94f908af8591a06e2818a");
 
 #[derive(Debug, Clone, ActorArgs)]
 pub struct PingPong;
@@ -51,10 +52,10 @@ async fn main() -> anyhow::Result<()> {
         spawn_child_process(&our_secret_key.public().to_string(), &child_secret)?;
     }
 
-    let dns = DnsResolver::with_nameserver("8.8.8.8:53".parse().unwrap());
+    let resolver = DnsResolver::with_nameserver("8.8.8.8:53".parse().unwrap());
     let endpoint = Endpoint::builder(presets::N0)
         .alpns(vec![b"theta".to_vec()])
-        .dns_resolver(dns)
+        .dns_resolver(resolver)
         .secret_key(our_secret_key)
         .bind()
         .await?;
@@ -80,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
 
     let _ = ctx.bind("ping_pong", ping_pong);
 
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
 
     info!("Connecting to peer: {}", other_public_key);
 
@@ -92,8 +93,8 @@ async fn main() -> anyhow::Result<()> {
 
     info!("sending ping to {ping_pong_url} every 5 seconds. Press Ctrl-C to stop.");
 
-    let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     tokio::spawn(async move {
         tokio::signal::ctrl_c().await.ok();
@@ -118,7 +119,7 @@ async fn main() -> anyhow::Result<()> {
         let sent_instant = Instant::now();
 
         match current_actor_ref
-            .ask(ping)
+            .send(ping)
             .timeout(Duration::from_secs(10))
             .await
         {
@@ -127,9 +128,9 @@ async fn main() -> anyhow::Result<()> {
 
                 info!("Connection lost, attempting to reconnect...");
 
-                let mut reconnect_delay = tokio::time::Duration::from_millis(500);
+                let mut reconnect_delay = Duration::from_millis(500);
 
-                let max_reconnect_delay = tokio::time::Duration::from_secs(10);
+                let max_reconnect_delay = Duration::from_secs(10);
 
                 let mut reconnect_attempts = 0;
 
@@ -174,7 +175,19 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn parse_keys(args: &[String]) -> anyhow::Result<(SecretKey, PublicKey, Option<SecretKey>)> {
-    if args.len() == 3 {
+    if args.len() != 3 {
+        info!("Parent process mode - generating keys...");
+
+        let parent_secret = SecretKey::generate();
+        let child_secret = SecretKey::generate();
+        let parent_public = parent_secret.public();
+        let child_public = child_secret.public();
+
+        info!("Generated parent key: {}", parent_public);
+        info!("Generated child key: {}", child_public);
+
+        Ok((parent_secret, child_public, Some(child_secret)))
+    } else {
         info!("Child process mode - using provided keys");
         info!("Received args[1] (other's public key): {}", &args[1]);
         info!(
@@ -199,18 +212,6 @@ fn parse_keys(args: &[String]) -> anyhow::Result<(SecretKey, PublicKey, Option<S
         );
 
         Ok((our_secret_key, other_public_key, None))
-    } else {
-        info!("Parent process mode - generating keys...");
-
-        let parent_secret = SecretKey::generate();
-        let child_secret = SecretKey::generate();
-        let parent_public = parent_secret.public();
-        let child_public = child_secret.public();
-
-        info!("Generated parent key: {}", parent_public);
-        info!("Generated child key: {}", child_public);
-
-        Ok((parent_secret, child_public, Some(child_secret)))
     }
 }
 
@@ -238,8 +239,8 @@ fn spawn_child_process(our_public_key: &str, child_secret: &SecretKey) -> anyhow
 }
 
 async fn connect_with_retry(ping_pong_url: &Url) -> ActorRef<PingPong> {
-    let mut retry_delay = tokio::time::Duration::from_millis(500);
-    let max_retry_delay = tokio::time::Duration::from_secs(30);
+    let mut retry_delay = Duration::from_millis(500);
+    let max_retry_delay = Duration::from_secs(30);
     let mut retry_count = 0;
 
     loop {

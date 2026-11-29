@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use chat_rooms::ChatRoom;
 use serde::{Deserialize, Serialize};
-use theta::prelude::*;
+use theta::prelude::{Actor, ActorRef, actor};
 use theta_macros::ActorArgs;
 #[cfg(feature = "ts")]
 use theta_macros::TsType;

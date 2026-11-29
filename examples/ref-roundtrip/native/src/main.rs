@@ -1,6 +1,6 @@
 use iroh::{Endpoint, endpoint::presets};
 use ref_actors::{Depot, SpawnItem};
-use theta::prelude::*;
+use theta::prelude::RootContext;
 use tracing_subscriber::{EnvFilter, fmt};
 
 #[tokio::main]
@@ -22,19 +22,22 @@ async fn main() -> anyhow::Result<()> {
     let depot = ctx.spawn(Depot::default());
 
     depot
-        .ask(SpawnItem {
+        .send(SpawnItem {
             label: "alpha".to_string(),
         })
+        .no_timeout()
         .await?;
     depot
-        .ask(SpawnItem {
+        .send(SpawnItem {
             label: "beta".to_string(),
         })
+        .no_timeout()
         .await?;
     depot
-        .ask(SpawnItem {
+        .send(SpawnItem {
             label: "gamma".to_string(),
         })
+        .no_timeout()
         .await?;
     ctx.bind("depot", depot).expect("bind failed");
     println!("PEER_KEY:{my_key}");

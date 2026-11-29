@@ -3,10 +3,10 @@
 ## Basics — Local actors, no networking
 
 ```sh
-# Simple counter — tell() and ask() basics
+# Simple counter — send().forget() and send().timeout(...)
 cargo run -p basics --bin readme_counter
 
-# Error handling patterns — tell vs ask error behavior
+# Error handling — fire-and-forget vs awaited requests
 cargo run -p basics --bin tell_error
 ```
 

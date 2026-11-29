@@ -10,7 +10,8 @@ use chat_manager::{ChatManager, CreateRoom, ListRooms, RoomInfo};
 use chat_rooms::SendMessage;
 use iroh::{Endpoint, dns::DnsResolver, endpoint::presets};
 use rust_embed::RustEmbed;
-use theta::prelude::*;
+use theta::prelude::{ActorRef, RootContext};
+use tokio::net::TcpListener;
 use tracing_subscriber::fmt::time::ChronoLocal;
 
 #[derive(RustEmbed)]
@@ -49,9 +50,9 @@ async fn main() -> anyhow::Result<()> {
     tracing_log::LogTracer::init().ok();
 
     let args: Vec<String> = std::env::args().collect();
-    let dns = DnsResolver::with_nameserver("8.8.8.8:53".parse().unwrap());
+    let resolver = DnsResolver::with_nameserver("8.8.8.8:53".parse().unwrap());
     let endpoint = Endpoint::builder(presets::N0)
-        .dns_resolver(dns)
+        .dns_resolver(resolver)
         .alpns(vec![b"theta".to_vec()])
         .bind()
         .await?;
@@ -65,9 +66,10 @@ async fn main() -> anyhow::Result<()> {
             ctx.bind("manager", manager.clone()).expect("bind failed");
 
             let info: RoomInfo = manager
-                .ask(CreateRoom {
+                .send(CreateRoom {
                     name: "general".into(),
                 })
+                .no_timeout()
                 .await?;
 
             println!("ROOM_CREATED:{my_key}");
@@ -87,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
                     }),
                 )
                 .route("/{*path}", axum::routing::get(static_file));
-            let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await?;
+            let listener = TcpListener::bind(format!("0.0.0.0:{port}")).await?;
 
             serve(listener, app).await?;
         }
@@ -106,16 +108,17 @@ async fn main() -> anyhow::Result<()> {
 
             println!("JOINED:{my_key}");
 
-            let rooms: Vec<RoomInfo> = manager.ask(ListRooms).await?;
+            let rooms: Vec<RoomInfo> = manager.send(ListRooms).no_timeout().await?;
 
             println!("ROOMS:{}", rooms.len());
 
             let room = &rooms.first().expect("host has no rooms").room;
 
-            room.tell(SendMessage {
+            room.send(SendMessage {
                 author: name.to_string(),
                 text: format!("Hello from {name}!"),
-            })?;
+            })
+            .forget()?;
             println!("SENT:Hello from {name}!");
             std::future::pending::<()>().await;
         }

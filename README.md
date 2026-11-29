@@ -32,9 +32,10 @@ Theta is an **ergonomic** yet **minimal** and **performant** application framewo
   - "Monitor" suggested by Carl Hewitt's Actor Model is implemented as (possibly remote) monitoring feature.
   - Available with feature `monitor`.
 - **Built-in persistence**
-  - Seamless respawn of actor from snapshot on file system, AWS S3 etc.
-  - Available with feature `persistence`.
+  - Respawn actors from snapshots.
+  - Opt in with `persistence`; enable `project_dir` as well for filesystem snapshots.
 - **WASM/Browser support**
+  - Enabled by default with `ts`, alongside `macros`, `remote`, and `monitor`.
   - See `examples/web-chat/` for a working P2P chat demo.
 
 <!-- ## Motivation
@@ -74,10 +75,10 @@ async fn main() -> anyhow::Result<()> {
     let ctx = RootContext::init_local();
     let counter = ctx.spawn(Counter { value: 0 });
 
-    let _ = counter.tell(5); // Fire-and-forget
+    counter.send(5).forget()?; // Fire-and-forget
 
-    let current = counter.ask(GetValue).await?; // Wait for response
-    println!("Current value: {current}");       // Current value: 5
+    let current = counter.send(GetValue).no_timeout().await?;
+    println!("Current value: {current}"); // Current value: 5
 
     Ok(())
 }
@@ -88,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
 Theta is currently under active development and API is subject to change. Not yet recommended for any serious business.
 ### Todo
 - Core
-  - [x] Make `Result::Err` implementing `std::fmt::Display` on `tell` to be logged as `tracing::error!` to prevent silent failure or code duplication
+  - [x] Return enqueue errors from fire-and-forget sends.
   - [x] Use concurrent hashmap
   - [ ] Fix duplicated removing disconnected peer message
 - Macros

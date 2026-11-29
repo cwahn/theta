@@ -5,8 +5,11 @@ use crossterm::{
     event::{Event, KeyCode, KeyModifiers, read},
     terminal,
 };
-use iroh::{PublicKey, dns::DnsResolver};
-use theta::{monitor::Update, prelude::*};
+use iroh::{PublicKey, dns::DnsResolver, endpoint::presets::N0};
+use theta::{
+    monitor::Update,
+    prelude::{ActorRef, RootContext, monitor},
+};
 use theta_flume::unbounded_anonymous;
 use tracing::{error, info};
 use tracing_subscriber::fmt::time::ChronoLocal;
@@ -20,9 +23,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
     tracing_log::LogTracer::init().ok();
 
-    let dns = DnsResolver::with_nameserver("8.8.8.8:53".parse().unwrap());
-    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
-        .dns_resolver(dns)
+    let resolver = DnsResolver::with_nameserver("8.8.8.8:53".parse().unwrap());
+    let endpoint = iroh::Endpoint::builder(N0)
+        .dns_resolver(resolver)
         .alpns(vec![b"theta".to_vec()])
         .bind()
         .await?;
@@ -31,25 +34,25 @@ async fn main() -> anyhow::Result<()> {
     info!("please enter the public key of the other peer:");
 
     let host_pk = read_host_pk_stdin().await?;
-    let url = Url::parse(&format!("iroh://manager@{host_pk}"))?;
+    let manager_url = Url::parse(&format!("iroh://manager@{host_pk}"))?;
 
-    info!("looking up Manager actor {url}");
+    info!("looking up Manager actor {manager_url}");
 
-    let manager = ActorRef::<Manager>::lookup(&url).await?;
+    let manager = ActorRef::<Manager>::lookup(&manager_url).await?;
     let worker_via_ask: ActorRef<Counter> = manager
-        .ask(GetWorker)
+        .send(GetWorker)
         .timeout(Duration::from_secs(5))
         .await?;
 
-    info!("monitoring manager actor {url}");
+    info!("monitoring manager actor {manager_url}");
 
-    let (tx, rx) = unbounded_anonymous();
+    let (update_tx, update_rx) = unbounded_anonymous();
 
-    if let Err(e) = monitor::<Manager>(url, tx).await {
+    if let Err(e) = monitor::<Manager>(manager_url, update_tx).await {
         error!("failed to monitor worker: {e}");
     }
 
-    let Some(init_update) = rx.recv().await else {
+    let Some(init_update) = update_rx.recv().await else {
         panic!("failed to receive initial update");
     };
 
@@ -95,13 +98,13 @@ async fn main() -> anyhow::Result<()> {
         match read()? {
             Event::Key(k) if k.code == KeyCode::Up => {
                 let _ = worker_via_ask
-                    .ask(Inc)
+                    .send(Inc)
                     .timeout(Duration::from_secs(5))
                     .await;
             }
             Event::Key(k) if k.code == KeyCode::Down => {
                 let _ = worker_via_ask
-                    .ask(Dec)
+                    .send(Dec)
                     .timeout(Duration::from_secs(5))
                     .await;
             }

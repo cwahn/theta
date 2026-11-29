@@ -6,6 +6,11 @@ use iroh::Endpoint;
 use theta_flume::unbounded_with_id;
 use tracing::{error, trace};
 use uuid::Uuid;
+#[cfg(feature = "remote")]
+use {
+    crate::remote::{base::ActorTypeId, peer::LocalPeer},
+    iroh::PublicKey,
+};
 
 #[cfg(feature = "monitor")]
 use crate::monitor::HDLS;
@@ -17,20 +22,15 @@ use crate::{
     compat,
     message::RawSignal,
 };
-#[cfg(feature = "remote")]
-use {
-    crate::remote::{base::ActorTypeId, peer::LocalPeer},
-    iroh::PublicKey,
-};
 
-/// Global registry mapping identifiers to actor references for named bindings.
-/// Backed by `ConcurrentMap` for reduced contention on high lookup concurrency.
+/// Concurrent registry of identifiers and their bound actor references.
 pub(crate) static BINDINGS: LazyLock<compat::ConcurrentMap<Ident, Arc<dyn AnyActorRef>>> =
     LazyLock::new(compat::ConcurrentMap::default);
 
-/// Actor execution context providing communication and spawning capabilities.
+/// Execution context passed to actor methods.
 ///
-/// The `Context` is passed to actor methods and provides access to:
+/// # Capabilities
+///
 /// - Self reference for sending messages to itself via `ctx.this.upgrade()`
 /// - Child actor management via `ctx.spawn()`
 /// - Actor metadata via `ctx.id()`
@@ -47,20 +47,10 @@ pub struct Context<A: Actor> {
     pub(crate) child_hdls: Arc<Mutex<Vec<WeakActorHdl>>>,
 }
 
-impl<A: Actor> Clone for Context<A> {
-    fn clone(&self) -> Self {
-        Self {
-            this: self.this.clone(),
-            this_hdl: self.this_hdl.clone(),
-            child_hdls: self.child_hdls.clone(),
-        }
-    }
-}
-
 /// Root context for the actor system.
 ///
-/// `RootContext` serves as the entry point for the actor system and provides
-/// methods for:
+/// # Capabilities
+///
 /// - Initializing the actor system (local or remote)
 /// - Spawning top-level actors
 /// - Binding actors to names for lookup
@@ -88,6 +78,55 @@ impl<A: Actor> Clone for Context<A> {
 pub struct RootContext {
     pub(crate) this_hdl: ActorHdl,
     pub(crate) child_hdls: Arc<Mutex<Vec<WeakActorHdl>>>,
+}
+
+/// Create a new actor instance with auto-generated ID.
+pub(crate) fn spawn_impl<Args: ActorArgs>(
+    parent: &ActorHdl,
+    args: Args,
+) -> (ActorHdl, ActorRef<Args::Actor>) {
+    spawn_with_id_impl(Uuid::new_v4(), parent, args)
+}
+
+/// Create a new actor instance with specified ID.
+pub(crate) fn spawn_with_id_impl<Args: ActorArgs>(
+    actor_id: ActorId,
+    parent_hdl: &ActorHdl,
+    args: Args,
+) -> (ActorHdl, ActorRef<Args::Actor>) {
+    let (msg_tx, msg_rx) = unbounded_with_id(actor_id);
+    let (sig_tx, sig_rx) = unbounded_with_id(actor_id);
+    let actor_hdl = ActorHdl(sig_tx);
+    let actor = ActorRef(msg_tx);
+    #[cfg(feature = "monitor")]
+    let _ = HDLS.insert(actor_id, actor_hdl.clone());
+
+    compat::spawn({
+        let actor = actor.downgrade();
+        let parent = parent_hdl.clone();
+        let hdl = actor_hdl.clone();
+
+        async move {
+            let config = ActorConfig::new(actor, parent, hdl, sig_rx, msg_rx, args);
+
+            config.exec().await;
+
+            #[cfg(feature = "monitor")]
+            let _ = HDLS.remove(&actor_id);
+        }
+    });
+
+    (actor_hdl, actor)
+}
+
+impl<A: Actor> Clone for Context<A> {
+    fn clone(&self) -> Self {
+        Self {
+            this: self.this.clone(),
+            this_hdl: self.this_hdl.clone(),
+            child_hdls: self.child_hdls.clone(),
+        }
+    }
 }
 
 impl<A: Actor> Context<A> {
@@ -121,19 +160,13 @@ impl<A: Actor> Context<A> {
         actor
     }
 
-    /// Terminate this actor and all its children.
+    /// Queue termination of this actor and its children without waiting for it.
     ///
     /// # Panics
     ///
     /// Panics if the signal channel is unexpectedly closed.
-    pub async fn terminate(&self) {
-        let (tx, rx) = oneshot::channel();
-
-        self.this_hdl
-            .raw_send(RawSignal::Terminate(Some(tx)))
-            .unwrap();
-
-        let _ = rx.await;
+    pub fn terminate(&self) {
+        self.this_hdl.raw_send(RawSignal::Terminate(None)).unwrap();
     }
 }
 
@@ -175,7 +208,8 @@ impl RootContext {
 
     /// Get a reference to the underlying iroh [`Endpoint`].
     ///
-    /// This provides access to iroh's networking layer, useful for:
+    /// # Uses
+    ///
     /// - Checking connection type via [`Endpoint::remote_info`]
     /// - Monitoring path changes on connections
     /// - Retrieving the endpoint's address with [`Endpoint::addr`]
@@ -202,9 +236,9 @@ impl RootContext {
     ///
     /// Panics if the internal child handle lock is poisoned.
     pub fn spawn<Args: ActorArgs>(&self, args: Args) -> ActorRef<Args::Actor> {
-        let (actor_hdl, actor) = spawn_impl(&self.this_hdl, args);
+        let (hdl, actor) = spawn_impl(&self.this_hdl, args);
 
-        self.child_hdls.lock().unwrap().push(actor_hdl.downgrade());
+        self.child_hdls.lock().unwrap().push(hdl.downgrade());
 
         actor
     }
@@ -249,16 +283,14 @@ impl RootContext {
             return None;
         }
 
-        let mut normalized: Ident = [0u8; 16];
+        let mut name: Ident = [0u8; 16];
 
-        normalized[..ident.len()].copy_from_slice(ident);
+        name[..ident.len()].copy_from_slice(ident);
 
-        Self::free_impl(&normalized)
+        Self::free_impl(&name)
     }
 
-    /// Terminate the root context and all spawned actors.
-    ///
-    /// Initiates system-wide shutdown and waits for all actors to terminate.
+    /// Start system-wide shutdown and wait for all actors to terminate.
     ///
     /// # Panics
     ///
@@ -266,7 +298,7 @@ impl RootContext {
     ///
     /// # Note
     ///
-    /// TODO: Make it support timeout for graceful shutdown with fallback to forced termination.
+    /// TODO: Add a graceful shutdown deadline before forcing termination.
     pub async fn terminate(&self) {
         let (tx, rx) = oneshot::channel();
 
@@ -277,28 +309,19 @@ impl RootContext {
         let _ = rx.await;
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn is_bound_impl<A: Actor>(ident: &[u8; 16]) -> bool {
-        BINDINGS
-            .with(ident, |actor| {
-                actor.as_any().is_some_and(|a| a.is::<ActorRef<A>>())
-            })
-            .unwrap_or(false)
-    }
-
     pub(crate) fn bind_impl<A: AnyActorRef>(ident: Ident, actor: A) {
         let _ = BINDINGS.insert(ident, Arc::new(actor));
     }
 
     #[cfg(feature = "remote")]
     pub(crate) fn lookup_any_local_impl(
-        actor_ty_id: ActorTypeId,
+        type_id: ActorTypeId,
         ident: &[u8; 16],
     ) -> Result<Arc<dyn AnyActorRef>, BindingError> {
         match Self::lookup_any_local_unchecked_impl(ident) {
             Err(err) => Err(err),
             Ok(actor) => {
-                if actor.ty_id() == actor_ty_id {
+                if actor.ty_id() == type_id {
                     Ok(actor)
                 } else {
                     Err(BindingError::TypeMismatch)
@@ -333,51 +356,53 @@ impl Default for RootContext {
             async move {
                 while let Some(sig) = sig_rx.recv().await {
                     match sig {
-                        RawSignal::Escalation(child_hdl, esc) => {
-                            error!(child = % child_hdl.id(), ? esc, "root received escalation");
+                        RawSignal::Escalation(child, esc) => {
+                            error!(child = % child.id(), ? esc, "root received escalation");
 
-                            if let Err(e) = child_hdl.raw_send(RawSignal::Terminate(None)) {
-                                error!(?e, "failed to send terminate to escalating child");
+                            if let Err(err) = child.raw_send(RawSignal::Terminate(None)) {
+                                error!(e = ?err, "failed to send terminate to escalating child");
                             }
                         }
                         RawSignal::ChildDropped => {
-                            let mut child_hdls = child_hdls.lock().unwrap();
+                            let mut children = child_hdls.lock().unwrap();
 
-                            child_hdls.retain(|hdl| match hdl.upgrade() {
+                            children.retain(|hdl| match hdl.upgrade() {
                                 None => false,
                                 Some(hdl) => hdl.0.sender_count() > 0,
                             });
                         }
-                        RawSignal::Terminate(k) => {
-                            let alive_hdls: Vec<_> = child_hdls
+                        RawSignal::Terminate(ack) => {
+                            let live: Vec<_> = child_hdls
                                 .lock()
                                 .unwrap()
                                 .iter()
-                                .filter_map(super::actor_ref::WeakActorHdl::upgrade)
+                                .filter_map(WeakActorHdl::upgrade)
                                 .collect();
-                            let child_rxs: Vec<_> = alive_hdls
+                            let rxs: Vec<_> = live
                                 .iter()
                                 .filter_map(|hdl| {
-                                    let (tx, rx) = oneshot::channel();
+                                    let (snd, rcv) = oneshot::channel();
 
-                                    match hdl.raw_send(RawSignal::Terminate(Some(tx))) {
-                                        Ok(()) => Some(rx),
+                                    match hdl.raw_send(RawSignal::Terminate(Some(snd))) {
+                                        Ok(()) => Some(rcv),
                                         Err(_) => None,
                                     }
                                 })
                                 .collect();
 
-                            for rx in child_rxs {
+                            for rx in rxs {
                                 let _ = rx.await;
                             }
 
-                            if let Some(k) = k {
-                                let _ = k.send(());
+                            if let Some(ack) = ack {
+                                let _ = ack.send(());
                             }
                         }
-                        RawSignal::Pause(k) | RawSignal::Resume(k) | RawSignal::Restart(k) => {
-                            if let Some(k) = k {
-                                let _ = k.send(());
+                        RawSignal::Pause(ack)
+                        | RawSignal::Resume(ack)
+                        | RawSignal::Restart(ack) => {
+                            if let Some(ack) = ack {
+                                let _ = ack.send(());
                             }
                         }
                         #[cfg(feature = "monitor")]
@@ -392,43 +417,4 @@ impl Default for RootContext {
             child_hdls,
         }
     }
-}
-
-/// Create a new actor instance with auto-generated ID.
-pub(crate) fn spawn_impl<Args: ActorArgs>(
-    parent_hdl: &ActorHdl,
-    args: Args,
-) -> (ActorHdl, ActorRef<Args::Actor>) {
-    spawn_with_id_impl(Uuid::new_v4(), parent_hdl, args)
-}
-
-/// Create a new actor instance with specified ID.
-pub(crate) fn spawn_with_id_impl<Args: ActorArgs>(
-    actor_id: ActorId,
-    parent_hdl: &ActorHdl,
-    args: Args,
-) -> (ActorHdl, ActorRef<Args::Actor>) {
-    let (msg_tx, msg_rx) = unbounded_with_id(actor_id);
-    let (sig_tx, sig_rx) = unbounded_with_id(actor_id);
-    let actor_hdl = ActorHdl(sig_tx);
-    let actor = ActorRef(msg_tx);
-    #[cfg(feature = "monitor")]
-    let _ = HDLS.insert(actor_id, actor_hdl.clone());
-
-    compat::spawn({
-        let actor = actor.downgrade();
-        let parent_hdl = parent_hdl.clone();
-        let actor_hdl = actor_hdl.clone();
-
-        async move {
-            let config = ActorConfig::new(actor, parent_hdl, actor_hdl, sig_rx, msg_rx, args);
-
-            config.exec().await;
-
-            #[cfg(feature = "monitor")]
-            let _ = HDLS.remove(&actor_id);
-        }
-    });
-
-    (actor_hdl, actor)
 }

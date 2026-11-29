@@ -1,6 +1,7 @@
 use iroh::{Endpoint, dns::DnsResolver, endpoint::presets};
 use monitoring::{Counter, Inc};
-use theta::prelude::*;
+use std::time::Duration;
+use theta::prelude::RootContext;
 use tracing::{error, info};
 use tracing_subscriber::fmt::time::ChronoLocal;
 
@@ -40,9 +41,9 @@ async fn main() -> anyhow::Result<()> {
     info!("ready to receive Inc/Dec messages. Press Ctrl-C to stop.");
 
     loop {
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
 
-        let Err(e) = counter.tell(Inc { amount: 1 }) else {
+        let Err(e) = counter.send(Inc { amount: 1 }).forget() else {
             continue;
         };
 

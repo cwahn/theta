@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use theta::prelude::*;
+use theta::prelude::{Actor, ActorArgs, RootContext, actor};
 use thiserror::Error;
 use tracing::info;
 
@@ -52,23 +52,26 @@ async fn main() -> anyhow::Result<()> {
 
     info!("three lines of error expected");
 
-    let _ = actor.tell(NoError);
-    let _ = actor.tell(ErrorResult);
-    let _ = actor.tell(DisplayResult);
-    let _ = actor.tell(NoneDisplayResult);
+    let _ = actor.send(NoError).forget();
+    let _ = actor.send(ErrorResult).forget();
+    let _ = actor.send(DisplayResult).forget();
+    let _ = actor.send(NoneDisplayResult).forget();
 
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     info!("`ask` does not log error, it should be handled by caller");
 
-    let _ = actor.ask(NoError).timeout(Duration::from_secs(1)).await?;
-    let _ = actor.ask(ErrorResult).timeout(Duration::from_secs(1)).await;
+    let _ = actor.send(NoError).timeout(Duration::from_secs(1)).await?;
     let _ = actor
-        .ask(DisplayResult)
+        .send(ErrorResult)
         .timeout(Duration::from_secs(1))
         .await;
     let _ = actor
-        .ask(NoneDisplayResult)
+        .send(DisplayResult)
+        .timeout(Duration::from_secs(1))
+        .await;
+    let _ = actor
+        .send(NoneDisplayResult)
         .timeout(Duration::from_secs(1))
         .await;
 

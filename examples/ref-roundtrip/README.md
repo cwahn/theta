@@ -34,18 +34,19 @@ npm test
 ```
 
 Playwright starts the Vite dev server (which in turn runs `wasm-pack`), launches
-the native binary, opens a headless Chromium, and checks that all five round-trip
+the native binary, opens a headless Chromium, and checks that all six round-trip
 scenarios report `✓ pass`.
 
 ## Test scenarios
 
 | ID | Description |
 |----|-------------|
-| T1 | `ask(SpawnItem)` returns `ActorRef<Item>` — ActorRef as return value |
-| T2 | `ask(Relay { target })` — `ActorRef<Item>` as a field inside the request message |
-| T3 | `ask(GetBundle)` returns `Bundle { a, b: ActorRef<Item> }` — struct with two ActorRef fields |
-| T4 | `ask(GetGroup)` returns `Group { members: Vec<ActorRef<Item>> }` — Vec of ActorRefs |
-| T5 | `ask(GetNested)` returns `Container { inner: Shelf { item: ActorRef<Item> } }` — nested struct |
+| T1 | `send({ SpawnItem: { label } }).noTimeout()` returns an `ItemRef` |
+| T2 | `send({ Relay: { target } }).noTimeout()` sends an `ItemRef` inside a message |
+| T3 | `send({ GetBundle: null }).noTimeout()` returns a struct with two item refs |
+| T4 | `send({ GetGroup: null }).noTimeout()` returns a vector of item refs |
+| T5 | `send({ GetNested: null }).noTimeout()` returns an item ref in a nested struct |
+| T6 | Reuses one item ref across sequential `Ping`, `Bump`, and `GetCount` requests |
 
-Each scenario also validates the ref by calling `itemRef.ask({ Ping: {} })` and
-asserting the expected `"pong:<label>"` response.
+Direct checks use `itemRef.send({ Ping: null }).noTimeout()`; the relay
+scenario checks the response after the receiving peer calls the ref.

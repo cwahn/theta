@@ -6,7 +6,7 @@ use iroh::{
     endpoint::{QuicTransportConfig, VarInt, presets},
 };
 use sysinfo::{System, get_current_pid};
-use theta::prelude::*;
+use theta::prelude::RootContext;
 use theta_c1m_bench::{Manager, Worker};
 use tracing::info;
 use tracing_subscriber::fmt::time::ChronoLocal;
@@ -35,7 +35,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     tracing_log::LogTracer::init().ok();
 
-    let n: usize = std::env::args()
+    let num: usize = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "100".to_string())
         .parse()
@@ -44,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
     let max_streams: u32 = std::env::var("MAX_STREAMS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| u32::try_from(n).unwrap_or(u32::MAX).saturating_add(10));
+        .unwrap_or_else(|| u32::try_from(num).unwrap_or(u32::MAX).saturating_add(10));
     let transport_config = QuicTransportConfig::builder()
         .max_concurrent_uni_streams(VarInt::from_u32(max_streams))
         .max_concurrent_bidi_streams(VarInt::from_u32(max_streams))
@@ -59,26 +59,26 @@ async fn main() -> anyhow::Result<()> {
     let ctx = RootContext::init(endpoint);
     let public_key = ctx.public_key();
 
-    info!("spawning {n} workers...");
+    info!("spawning {num} workers...");
 
     let t_spawn = Instant::now();
 
-    let mut workers = Vec::with_capacity(n);
+    let mut workers = Vec::with_capacity(num);
 
-    for i in 0..n {
+    for i in 0..num {
         workers.push(ctx.spawn(Worker { id: i as u64 }));
     }
 
     let spawn_dur = t_spawn.elapsed();
     let mem_after = memory_usage_mb();
 
-    info!("spawned {n} workers in {spawn_dur:?} (mem: {mem_before:.1} -> {mem_after:.1} MB)");
+    info!("spawned {num} workers in {spawn_dur:?} (mem: {mem_before:.1} -> {mem_after:.1} MB)");
 
     let manager = ctx.spawn(Manager { workers });
 
     ctx.bind("manager", manager)?;
     println!("PUBLIC_KEY:{public_key}");
-    println!("Server ready with {n} workers. Ctrl-C to stop.");
+    println!("Server ready with {num} workers. Ctrl-C to stop.");
     tokio::signal::ctrl_c().await.ok();
     println!("\nReceived Ctrl-C, exiting.");
 

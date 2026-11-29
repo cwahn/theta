@@ -1,8 +1,9 @@
 use std::str::FromStr;
+use std::time::Duration;
 
 use iroh::{Endpoint, PublicKey, dns::DnsResolver, endpoint::presets};
 use monitoring::Counter;
-use theta::{monitor::monitor, prelude::*};
+use theta::{monitor::monitor, prelude::RootContext};
 use theta_flume::unbounded_anonymous;
 use tracing::{error, info};
 use tracing_subscriber::fmt::time::ChronoLocal;
@@ -76,6 +77,6 @@ async fn main() -> anyhow::Result<()> {
     });
 
     loop {
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }

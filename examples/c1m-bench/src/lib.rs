@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use theta::prelude::*;
+use theta::prelude::{Actor, ActorArgs, ActorRef, actor};
 
 const WORKER_UUID: uuid::Uuid = uuid::uuid!("a1b2c3d4-e5f6-7890-abcd-ef0123456789");
 const MANAGER_UUID: uuid::Uuid = uuid::uuid!("b2c3d4e5-f6a7-8901-bcde-f01234567890");

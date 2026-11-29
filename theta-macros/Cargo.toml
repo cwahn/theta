@@ -21,6 +21,8 @@ persistence = []
 remote = []
 monitor = []
 ts = []
+http = []
+mcp = []
 
 
 [dependencies]

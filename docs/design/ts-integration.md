@@ -2,8 +2,8 @@
 
 ## Problem
 
-The current TS/WASM bridge in `theta-macros/src/ts.rs` special-cases `ActorRef` at
-the top level of return types (`extract_actor_ref_inner`) but fails for any other
+The original TS/WASM bridge in `theta-macros/src/ts.rs` special-cases `ActorRef` at
+the top level of return types (`extract_actor_ref_inner`) but failed for any other
 position.  Any nesting — `Vec<ActorRef<X>>`, `Option<ActorRef<X>>`,
 `Struct { ref: ActorRef<X> }`, or deeper — falls through to `serde_wasm_bindgen`
 which calls `ActorRef::serialize`.  That impl only works inside a `PEER` task-local
@@ -12,7 +12,7 @@ migration, calling outside `PEER` scope no longer panics — it produces an `Act
 string.  This is still **semantically wrong** at the JS boundary (JS receives a hex
 string instead of an `XRef` wasm-bindgen class instance).
 
-Concrete broken scenarios:
+Scenarios the original bridge could not handle:
 
 | Pattern | Example | Failure mode |
 |---------|---------|-------------|
@@ -27,8 +27,7 @@ Concrete broken scenarios:
 
 The **graceful serde migration** (`docs/design/graceful-serde.md`) has landed.
 `ActorRef`'s serde impls dispatch on `PEER.try_get()` — `Some` → network path
-(unchanged), `None` → platform fallback (currently `ActorId`).  The `None` arm
-is the extension point for wasm32+ts preserve-based serialization.
+(DTO), `None` → platform fallback (`ActorId` on native; preserve on `wasm32 + ts`).
 
 ### Constraint: TsActor bound on wasm32+ts
 
@@ -38,10 +37,10 @@ cfg-gated separate `impl` blocks.
 
 **Consequence:** On `wasm32 + ts + remote`, where `Actor::Msg` requires
 `Serialize + Deserialize`, all actors whose `ActorRef` appears in any serializable
-type (message fields, return types, view types) must have `#[actor(ts)]`.
+type (message fields, return types, view types) must have `#[actor(UUID, ts)]`.
 
-With `remote` OFF (local-only WASM + ts), the constraint is narrow: only affects
-ts-exposed actors' return types and views.
+With `remote` disabled, `ActorRef` does not implement Serde. The local bridge
+still works for serializable messages, views, and results that do not contain an actor ref.
 
 ## Solution
 
@@ -50,12 +49,12 @@ Use `serde_wasm_bindgen::preserve` to pass `ActorRef` through serde as opaque
 
 ### Core idea
 
-On `wasm32` target, `ActorRef<A>` implements `Serialize` and `Deserialize`
-using `serde_wasm_bindgen::preserve`:
+On `wasm32 + ts + remote`, the non-network Serde path uses
+`serde_wasm_bindgen::preserve`:
 
 - **Serialize**: wrap `ActorRef<A>` → `<A as TsActor>::WasmRef` → `JsValue` →
   `preserve::serialize` passes it through.
-- **Deserialize**: `preserve::deserialize` yields the raw `JsValue` → `dyn_into`
+- **Deserialize**: `preserve::deserialize` yields the raw `JsValue` → `TsActorRef::from_js_value`
   recovers the `WasmRef` → extract inner `ActorRef<A>`.
 
 Because `preserve` is transparent to the serde data model, this works at **any
@@ -83,15 +82,17 @@ code generation.
 
 ## Design
 
-### 1. `TsActor` and `TsActorRef` traits (theta-ts)
+### 1. `TsActor` and `TsActorRef` traits
+
+Defined in `theta::ts` and re-exported by `theta-ts`.
 
 ```rust
-/// Implemented by #[actor(ts)] on the actor struct.
+/// Implemented by #[actor(UUID, ts)] on the actor struct.
 pub trait TsActor: Actor {
     type WasmRef: TsActorRef<Self>;
 }
 
-/// Implemented by #[actor(ts)] on the generated XRef struct.
+/// Implemented by #[actor(UUID, ts)] on the generated XRef struct.
 pub trait TsActorRef<A: TsActor>: Sized + Into<JsValue> {
     fn from_ref(actor_ref: ActorRef<A>) -> Self;
     fn inner_ref(&self) -> ActorRef<A>;
@@ -140,118 +141,52 @@ impl<A: Actor + TsActor> Serialize for ActorRef<A> {
 }
 ```
 
-Same pattern for `Deserialize` — `None` arm uses `preserve::deserialize` + `dyn_into`
-on wasm32+ts, `ActorId` lookup elsewhere.
+The `Deserialize` fallback uses `preserve::deserialize` and `TsActorRef::from_js_value`
+on `wasm32 + ts`, and actor-ID lookup elsewhere. Both implementations require `remote`.
 
 **Note**: On wasm32+ts, the bound is `A: Actor + TsActor`.  See the TsActor constraint
 in the Prerequisite section above.
 
-### 3. Simplified macro codegen (theta-macros/src/ts.rs)
+### 3. Send and monitoring codegen (`theta-macros/src/ts.rs`)
 
-The entire `extract_actor_ref_inner` special-case and per-variant ask dispatch
-is removed.  All paths become uniform:
+Generated send exports decode the externally tagged message through
+`theta::ts::from_js_value`. Each arm calls the Rust `send` builder; awaited
+results use `theta::ts::to_js_value`, except unit returns, which become JS
+`undefined`. These conversions clear the peer scope so nested actor refs remain
+JS wrapper instances rather than DTOs.
 
-```rust
-// tell — uniform for ALL message types
-pub fn tell(&self, msg: JsValue) -> Result<(), JsError> {
-    let ts_msg: #ts_msg_enum_ident = serde_wasm_bindgen::from_value(msg)?;
-    self.inner.send(ts_msg.into(), Continuation::Nil)?;
-    Ok(())
-}
-
-// ask — uniform for ALL return types (no ActorRef special case)
-pub async fn ask(&self, msg: JsValue) -> Result<JsValue, JsError> {
-    let ts_msg: #ts_msg_enum_ident = serde_wasm_bindgen::from_value(msg)?;
-    match ts_msg {
-        // Every variant: send → await → to_value
-        #ts_msg_enum_ident::SomeMsg(inner) => {
-            let rust_msg = #rust_enum_ident::__SomeMsg(inner);
-            let (tx, rx) = futures::channel::oneshot::channel();
-            self.inner.send(rust_msg, Continuation::Reply(tx))?;
-            let any = rx.await?;
-            let result = *any.downcast::<ReturnType>()?;
-            serde_wasm_bindgen::to_value(&result)  // ActorRef fields auto-preserved
-        }
-    }
-}
-
-// prep — uniform
-pub async fn prep(&self) -> Result<JsValue, JsError> {
-    // ... monitor setup ...
-    serde_wasm_bindgen::to_value(&view)  // ActorRef fields in View auto-preserved
-}
-
-// initStream — uniform
-pub async fn init_stream(&self, callback: js_sys::Function) -> Result<(), JsError> {
-    // ... on each update ...
-    let js_val = serde_wasm_bindgen::to_value(&view)?;  // auto-preserved
-    callback.call1(&JsValue::NULL, &js_val)?;
-}
-
-// spawn — uniform
-pub fn spawn(args: JsValue) -> Result<XRef, JsError> {
-    let actor_args: Actor = serde_wasm_bindgen::from_value(args)?;  // ActorRef fields auto-extracted
-    let actor_ref = root_ctx().spawn(actor_args);
-    Ok(XRef::from_ref(actor_ref))
-}
-```
+`prep` subscribes for the initial view and returns `null` if no initial state
+arrives. `initStream(callback)` subscribes for state updates and ignores
+lifecycle status updates. Both use remote-aware monitoring when `remote` is
+enabled and local monitoring otherwise.
 
 ### 4. Generated XRef class
 
-The `#[actor(ts)]` macro generates (all behind `cfg(all(feature = "ts", target_arch = "wasm32"))`):
+`#[actor(UUID, ts)]` generates the wasm-bindgen class when `ts` is enabled on
+`wasm32`. The class exposes `id`, `prep()`, `initStream(callback)`, and the
+internal `__thetaSendForget`, `__thetaSendNoTimeout`, `__thetaSendTimeoutMillis`,
+`__thetaSendTimeoutSecs`, and `__thetaSendTimeoutMicros` methods for actors with
+messages. Vite's `theta:actors` module adds the typed builder to those classes:
 
-```rust
-#[wasm_bindgen]
-pub struct ChatRoomRef {
-    inner: ActorRef<ChatRoom>,
-}
-
-#[wasm_bindgen]
-impl ChatRoomRef {
-    #[wasm_bindgen(getter)]
-    pub fn id(&self) -> String { self.inner.id().to_string() }
-
-    pub fn tell(&self, msg: JsValue) -> Result<(), JsError> { /* uniform */ }
-    pub async fn ask(&self, msg: JsValue) -> Result<JsValue, JsError> { /* uniform */ }
-    pub async fn prep(&self) -> Result<JsValue, JsError> { /* uniform */ }
-    pub async fn init_stream(&self, callback: js_sys::Function) -> Result<(), JsError> { /* uniform */ }
-}
-
-impl TsActorRef<ChatRoom> for ChatRoomRef {
-    fn from_ref(actor_ref: ActorRef<ChatRoom>) -> Self { Self { inner: actor_ref } }
-    fn inner_ref(&self) -> ActorRef<ChatRoom> { self.inner.clone() }
-}
-
-impl TsActor for ChatRoom {
-    type WasmRef = ChatRoomRef;
-}
+```typescript
+room.send({ SendMessage: message }).forget();
+const history = await room.send({ GetHistory: null }).timeoutMillis(500);
 ```
+
+The other await terminals are `noTimeout()`, `timeoutSecs(secs)`, and
+`timeoutMicros(us)`. The builder is a Vite adapter, not a raw WASM export.
 
 ### 5. Free functions
 
-```rust
-#[wasm_bindgen]
-pub fn spawnChatRoom(args: JsValue) -> Result<ChatRoomRef, JsError> {
-    let actor: ChatRoom = serde_wasm_bindgen::from_value(args)?;
-    Ok(ChatRoomRef::from_ref(root_ctx().spawn(actor)))
-}
-
-#[wasm_bindgen]
-pub fn lookupChatRoomLocal(name: &str) -> Result<ChatRoomRef, JsError> {
-    Ok(ChatRoomRef::from_ref(ActorRef::<ChatRoom>::lookup_local(name)?))
-}
-
-#[wasm_bindgen]
-pub fn bindChatRoom(name: &str, handle: &ChatRoomRef) -> Result<(), JsError> {
-    root_ctx().bind(name, handle.inner.clone())?;
-    Ok(())
-}
-```
+For `ChatRoom`, the macro exports `spawnChatRoom(args)`,
+`lookupChatRoomLocal(name)`, and `bindChatRoom(name, ref)`. With `remote`
+enabled, it also exports the asynchronous `lookupChatRoom(url)`.
 
 ### 6. TypeScript type declarations
 
 The `typescript_custom_section` emits types matching the serde externally-tagged
-convention.  `ActorRef<X>` positions map to `XRef`.
+convention. `ActorRef<X>` positions map to `XRef`. The section also emits
+`@theta-actor` metadata for Vite’s builder and React hook declarations.
 
 ```typescript
 // Auto-generated in wasm-pack output
@@ -271,69 +206,44 @@ they follow the serde externally-tagged JSON shape and the user defines them via
 `#[derive(TsType)]` only if they want explicit TS interfaces.  Otherwise, the
 plain-object shape is implicit from usage.
 
-### 7. Dead code cleanup
+### 7. React hooks
 
-The following in `theta-ts/ts/theta-ts/` is unused and should be removed:
-
-| File | Status |
-|------|--------|
-| `src/core/ref.ts` (generic `ActorRef<A>`) | Dead — replace with thin re-export utilities if needed |
-| `src/core/descriptor.ts` (`ActorDescriptor`) | Dead — the generated `typescript_custom_section` replaces this |
-| `src/core/stream.ts` (`CachedStream`) | Dead — stream is handled by the generated `initStream` |
-| `src/react/hooks.ts` | Useful pattern — but needs rewrite to work with generated `XRef` classes directly |
-
-React hooks should be rewritten to accept the generated `XRef` type directly
-(not a generic `ActorRef<ActorDescriptor>`).
+`src/core/stream.ts` retains `CachedStream`, which shares an `initStream`
+subscription per actor ID. The React hooks accept the generated refs through the
+`ActorStreamable` interface. They do not need a generic actor descriptor.
 
 ## Performance
 
 `serde_wasm_bindgen` does NOT serialize to bytes.  It directly constructs JS
 objects via `Reflect` API — the same operations as hand-written conversion code.
 `preserve` adds zero overhead: it passes the `JsValue` pointer through.
-`dyn_into` is a single prototype chain check.  `inner_ref()` is an `Arc::clone`.
+`from_js_value()` uses wasm-bindgen’s `TryFromJsValue`. `inner_ref()` clones the actor reference.
 
 ## Migration
 
-### Removed from theta-macros/src/ts.rs
-- `extract_actor_ref_inner()` function
-- Per-variant ActorRef special-case in ask arms
-- `serde_wasm_bindgen::to_value` calls that serialize ActorRef returns specially
-- The `is_unit_type` / `is_void` dispatch for ask (replaced with uniform to_value)
-
-### Updated in theta/src/remote/serde.rs — LANDED
-- `impl Serialize for ActorRef<A>` now dispatches on `PEER.try_get()` (graceful serde)
-- `impl Deserialize for ActorRef<A>` now dispatches on `PEER.try_get()` (graceful serde)
-- **This phase**: split into two cfg-gated impls; wasm32+ts arm uses preserve in the `None` path
-
-### Added to theta-ts/src/lib.rs
-- `inner_ref()` method on `TsActorRef` trait
-- `from_js_value()` method on `TsActorRef` trait (replaces `JsCast`-based `dyn_into`)
-- `Into<JsValue>` supertrait on `TsActorRef`
-
-### Added to theta/src/remote/serde.rs (behind cfg)
-- wasm32+ts: `impl<A: Actor + TsActor> Serialize for ActorRef<A>` (preserve-based `None` arm)
-- wasm32+ts: `impl<A: Actor + TsActor> Deserialize for ActorRef<A>` (preserve-based `None` arm)
-- non-wasm32 or no ts: `impl<A: Actor> Serialize/Deserialize for ActorRef<A>` (ActorId fallback, unchanged from graceful serde)
-
-### examples/web-chat/chat-manager
-- Remove `#[serde(skip)]` on `rooms: HashMap<String, ActorRef<ChatRoom>>`
-  (ActorRef now serializes correctly at the JS boundary via preserve)
+- In Rust, replace `tell(msg)` with `send(msg).forget()` and `ask(msg).await`
+  with `send(msg).no_timeout().await`.
+- From `theta:actors`, replace `ref.tell(msg)` with `ref.send(msg).forget()` and
+  `ref.ask(msg)` with `ref.send(msg).noTimeout()`.
+- Actor refs in serializable WASM messages, views, and returns use the
+  `wasm32 + ts + remote` Serde path and require `#[actor(UUID, ts)]` on the referenced actors.
 
 ## Framework-Site DTO Bypass
 
-### Problem
+### Original problem
 
 On `wasm32 + ts + remote`, the cfg-gated serde impls require `A: Actor + TsActor`.
-Two internal framework sites serialize/deserialize `ActorRef<A>` with only `A: Actor`:
+Two internal framework sites previously attempted to serialize or deserialize
+`ActorRef<A>` with only `A: Actor`:
 
 | Site | Code | Error |
 |------|------|-------|
 | `AnyActorRef::serialize()` | `postcard::to_stdvec(&self)` | `ActorRef<A>: Serialize` needs `TsActor` |
 | `Peer::lookup()` | `postcard::from_bytes::<ActorRef<A>>(&bytes)` | `ActorRef<A>: Deserialize` needs `TsActor` |
 
-Both sites always execute inside `PEER` scope — the `Some` arm fires, which only
-uses `ActorRefDto` (no `TsActor` needed).  The `None` arm (preserve/TsActor) is
-unreachable at these sites.  The error is purely compile-time.
+Both sites already used a `PEER` scope and only needed the DTO path. The
+`TsActor` bound still applied at compile time, even though the fallback was
+unreachable at those sites.
 
 ### Fix — Direct DTO Serialization
 
@@ -354,7 +264,7 @@ let actor: ActorRef<A> = PEER
     .map_err(RemoteError::BindingError)?;
 ```
 
-**Wire compatibility**: Identical.  The original path (`postcard → Serialize for ActorRef
+**DTO encoding**: Identical for this serialization path.  The original path (`postcard → Serialize for ActorRef
 → PEER.try_get() → Some → ActorRefDto`) produces the same bytes as the direct path
 (`postcard → Serialize for ActorRefDto`).
 
@@ -369,8 +279,7 @@ for user-facing serde (JS boundary, platform fallback).
 
 ### Also Fixed
 
-Missing `use crate::ts::TsActorRef as _` import in `serde.rs` — needed for
-`from_ref()` and `inner_ref()` method resolution in wasm32+ts impls.
+`serde.rs` imports `TsActorRef` to resolve the wrapper methods on `wasm32 + ts`.
 
 ## Decisions
 
@@ -381,10 +290,10 @@ Missing `use crate::ts::TsActorRef as _` import in `serde.rs` — needed for
 | T3 | No new trait (ToJs/FromJs) needed — serde + preserve is sufficient |
 | T4 | No additional derives needed on user message/view types |
 | T5 | `#[derive(TsType)]` remains optional — for explicit TS interface generation only |
-| T6 | The `#[actor(ts)]` macro codegen uses uniform serde paths (no type-matching) |
+| T6 | The `#[actor(UUID, ts)]` macro codegen uses uniform serde paths for actor refs |
 | T7 | Prerequisite: graceful serde migration (PEER.try_get() dispatch, not Encode/Decode) — LANDED |
 | T8 | `TsActorRef` uses `Into<JsValue>` + `from_js_value()` (not `JsCast` — unavailable for exported structs) |
 | T9 | React hooks rewritten to use generated XRef types directly |
-| T10 | Dead generic TS-side code (ActorRef, CachedStream, ActorDescriptor) removed |
-| T11 | On wasm32+ts+remote, all actors whose `ActorRef` appears in Serialize types must have `#[actor(ts)]` |
+| T10 | The generic ActorRef and ActorDescriptor are not used; CachedStream is retained |
+| T11 | On wasm32+ts+remote, all actors whose `ActorRef` appears in Serialize types must have `#[actor(UUID, ts)]` |
 | T12 | Framework-internal serde sites bypass `ActorRef` serde impls — serialize `ActorRefDto` directly |

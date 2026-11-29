@@ -5,7 +5,7 @@ use std::{
 
 use iroh::{Endpoint, PublicKey, dns::DnsResolver, endpoint::presets};
 use ping_pong::{Ping, PingPong};
-use theta::prelude::*;
+use theta::prelude::{ActorRef, RootContext};
 use tracing::{error, info};
 use tracing_subscriber::fmt::time::ChronoLocal;
 use url::Url;
@@ -83,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
 
     info!("sending ping to {ping_pong_url} every 5 seconds. Press Ctrl-C to stop.");
 
-    let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
 
     loop {
         interval.tick().await;
@@ -95,7 +95,7 @@ async fn main() -> anyhow::Result<()> {
         let sent_instant = Instant::now();
 
         match other_ping_pong
-            .ask(ping)
+            .send(ping)
             .timeout(Duration::from_secs(20))
             .await
         {

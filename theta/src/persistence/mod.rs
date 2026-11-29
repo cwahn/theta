@@ -1,17 +1,11 @@
-//! Actor persistence capabilities for state snapshots and recovery.
-//!
-//! This module enables actors to persist their state and recover from failures
-//! or system restarts. It provides a flexible architecture that supports
-//! multiple storage backends and automatic snapshot management.
+//! Actor state snapshots and recovery after failures or restarts.
 //!
 //! # Core Concepts
 //!
 //! ## Snapshots
 //!
-//! A **snapshot** is a serializable representation of an actor's state that can be
-//! captured from the Actor's current state and supports serde for restoration.
-//! Snapshots are one of the `ActorArgs`, which means they can be used to initialize
-//! actors during recovery. Snapshots must:
+//! A snapshot captures the state needed to initialize an actor on recovery.
+//!
 //! - Capture all essential state needed to restore the actor
 //! - Be serializable (implement `Serialize` + `Deserialize`)
 //! - Be usable as actor initialization arguments (implement `ActorArgs`)
@@ -19,13 +13,15 @@
 //!
 //! ## Storage Backends
 //!
-//! Storage backends implement the `PersistentStorage` trait and handle:
+//! Backends implement `PersistentStorage`.
+//!
 //! - Reading snapshots by actor ID
 //! - Writing snapshots atomically
 //! - Storage-specific optimizations (compression, indexing, etc.)
 //!
-//! Built-in storage backends:
-//! - **File system**: Local disk storage with configurable directories
+//! ### Built-in backend
+//!
+//! Local disk storage supports configurable directories.
 //!
 //! ## Persistence Lifecycle
 //!
@@ -42,7 +38,7 @@
 //! use theta::prelude::*;
 //! use serde::{Serialize, Deserialize};
 //!
-//! #[derive(Debug, Clone, Serialize, Deserialize, ActorArgs)]
+//! #[derive(Debug, Clone, Serialize, Deserialize, ActorArgs, PersistentActor)]
 //! struct Counter {
 //!     value: i64,
 //!     name: String,
@@ -57,9 +53,9 @@
 //! # }
 //! # static STORAGE: DummyStorage = DummyStorage;
 //!
-//! // The `snapshot` flag automatically implements PersistentActor
+//! // The derive implements PersistentActor
 //! // with Snapshot = Counter, RuntimeArgs = (), ActorArgs = Counter
-//! #[actor("12345678-1234-5678-9abc-123456789abc", snapshot)]
+//! #[actor("12345678-1234-5678-9abc-123456789abc")]
 //! impl Actor for Counter {
 //!     const _: () = {
 //!         async |Increment(amount): Increment| {
@@ -77,11 +73,11 @@
 //! # use theta::prelude::*;
 //! # use serde::{Serialize, Deserialize};
 //! # use std::collections::HashMap;
-//! # #[derive(Debug, Clone, Serialize, Deserialize, ActorArgs)]
+//! # #[derive(Debug, Clone, Serialize, Deserialize, ActorArgs, PersistentActor)]
 //! # struct Counter { value: i64, cache: HashMap<String, String> }
 //! # #[derive(Debug, Clone, Serialize, Deserialize)]
 //! # struct Increment(i64);
-//! # #[actor("aaaaaaaa-bbbb-cccc-dddd-999999999999", snapshot)]
+//! # #[actor("aaaaaaaa-bbbb-cccc-dddd-999999999999")]
 //! # impl Actor for Counter {
 //! #     const _: () = { async |Increment(_): Increment| {}; };
 //! # }
@@ -114,11 +110,11 @@
 //! ```no_run
 //! # use theta::prelude::*;
 //! # use serde::{Serialize, Deserialize};
-//! # #[derive(Debug, Clone, Serialize, Deserialize, ActorArgs)]
+//! # #[derive(Debug, Clone, Serialize, Deserialize, ActorArgs, PersistentActor)]
 //! # struct Counter { value: i64, name: String }
 //! # #[derive(Debug, Clone, Serialize, Deserialize)]
 //! # struct Increment(i64);
-//! # #[actor("aaaaaaaa-bbbb-cccc-dddd-aaaaaaaaaaaa", snapshot)]
+//! # #[actor("aaaaaaaa-bbbb-cccc-dddd-aaaaaaaaaaaa")]
 //! # impl Actor for Counter {
 //! #     const _: () = { async |Increment(_): Increment| {}; };
 //! # }

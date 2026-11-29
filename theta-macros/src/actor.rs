@@ -1,12 +1,18 @@
 use proc_macro::TokenStream;
-use proc_macro2::{Literal, Span, TokenStream as TokenStream2, TokenTree};
+#[cfg(feature = "remote")]
+use proc_macro2::Literal;
+use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 use syn::{
     Block, DeriveInput, Expr, ExprClosure, Ident, ImplItem, ItemImpl, LitStr, Pat, Result,
     ReturnType, Stmt, Token, Type, TypePath, Variant,
-    fold::fold_block,
-    fold::{Fold, fold_expr, fold_stmt},
+    fold::{Fold, fold_block, fold_expr, fold_stmt},
     parse_macro_input, parse_quote, parse2,
+};
+
+use crate::actor_protocols::{
+    BehaviorProtocolAttrs, ProtocolOperation, ProtocolSet, generate_actor_protocol_impls,
+    parse_behavior_attrs,
 };
 
 #[derive(Debug, Clone)]
@@ -16,113 +22,10 @@ enum UuidArg {
     Const(Expr),
 }
 
-impl syn::parse::Parse for ActorArgs {
-    fn parse(input: syn::parse::ParseStream) -> Result<Self> {
-        let uuid = if input.peek(LitStr) {
-            UuidArg::Literal(input.parse::<LitStr>()?)
-        } else {
-            UuidArg::Const(input.parse::<Expr>()?)
-        };
-
-        let mut snapshot = None;
-        let mut feature = None;
-        let mut ts = false;
-
-        while input.peek(Token![,]) {
-            input.parse::<Token![,]>()?;
-
-            if input.is_empty() {
-                break;
-            }
-
-            if !input.peek(Ident) {
-                continue;
-            }
-
-            let ident: Ident = input.parse()?;
-
-            match ident.to_string().as_str() {
-                "snapshot" => {
-                    if input.peek(Token![=]) {
-                        input.parse::<Token![=]>()?;
-
-                        let snapshot_type: TypePath = input.parse()?;
-
-                        snapshot = Some(SnapshotArg::Explicit(snapshot_type));
-                    } else {
-                        snapshot = Some(SnapshotArg::UseSelf);
-                    }
-                }
-                "feature" => {
-                    if input.peek(Token![=]) {
-                        input.parse::<Token![=]>()?;
-
-                        let feature_str: LitStr = input.parse()?;
-
-                        feature = Some(feature_str);
-                    } else {
-                        return Err(syn::Error::new_spanned(
-                            ident,
-                            "Expected 'feature = \"name\"'",
-                        ));
-                    }
-                }
-                "ts" => {
-                    ts = true;
-                }
-                _ => {
-                    return Err(syn::Error::new_spanned(
-                        ident,
-                        "Expected 'snapshot', 'feature', or 'ts'",
-                    ));
-                }
-            }
-        }
-
-        Ok(Self {
-            uuid,
-            snapshot,
-            feature,
-            ts,
-        })
-    }
-}
-
-pub fn actor_impl(args: TokenStream, input: TokenStream) -> TokenStream {
-    let args = parse_macro_input!(args as ActorArgs);
-    let input_tokens = TokenStream2::from(input);
-
-    let input = match parse2::<ItemImpl>(input_tokens) {
-        Err(err) => return TokenStream::from(err.to_compile_error()),
-        Ok(input) => input,
-    };
-
-    if let Err(err) = validate_actor_impl_structure(&input) {
-        return TokenStream::from(err.to_compile_error());
-    }
-
-    match generate_actor_impl(input, &args) {
-        Err(err) => TokenStream::from(err.to_compile_error()),
-        Ok(tokens) => TokenStream::from(tokens),
-    }
-}
-
-pub fn derive_actor_args_impl(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as syn::DeriveInput);
-
-    generate_actor_args_impl(&input).into()
-}
-
-#[derive(Debug, Clone)]
-enum SnapshotArg {
-    UseSelf,
-    Explicit(TypePath),
-}
-
 #[derive(Debug, Clone)]
 struct ActorArgs {
     uuid: UuidArg,
-    snapshot: Option<SnapshotArg>,
+    protocols: ProtocolSet,
     feature: Option<LitStr>,
     #[allow(dead_code)]
     ts: bool,
@@ -134,14 +37,40 @@ struct AsyncClosure {
     param_type: TypePath,
     return_type: Option<Type>,
     body: Block,
+    protocols: BehaviorProtocolAttrs,
+}
+
+pub fn actor_impl(args: TokenStream, src: TokenStream) -> TokenStream {
+    let args = parse_macro_input!(args as ActorArgs);
+    let src_toks = TokenStream2::from(src);
+
+    let src = match parse2::<ItemImpl>(src_toks) {
+        Err(err) => return TokenStream::from(err.to_compile_error()),
+        Ok(src) => src,
+    };
+
+    if let Err(err) = validate_actor_impl_structure(&src) {
+        return TokenStream::from(err.to_compile_error());
+    }
+
+    match generate_actor_impl(src, &args) {
+        Err(err) => TokenStream::from(err.to_compile_error()),
+        Ok(toks) => TokenStream::from(toks),
+    }
+}
+
+pub fn derive_actor_args_impl(src: TokenStream) -> TokenStream {
+    let src = parse_macro_input!(src as syn::DeriveInput);
+
+    generate_actor_args_impl(&src).into()
 }
 
 fn validate_actor_impl_structure(input: &ItemImpl) -> Result<()> {
-    let is_actor_impl = matches!(
+    let is_actor = matches!(
         &input.trait_, Some((_bang, path, _for)) if path.segments.last().is_some_and(|s| s.ident == "Actor")
     );
 
-    if !is_actor_impl {
+    if !is_actor {
         return Err(syn::Error::new_spanned(
             &input.self_ty,
             "#[actor(...)] must be applied to `impl ::theta::actor::Actor for T { ... }`",
@@ -158,8 +87,8 @@ fn validate_actor_impl_structure(input: &ItemImpl) -> Result<()> {
         }
 
         match &const_item.expr {
-            syn::Expr::Block(block_expr) => {
-                validate_closures_in_block(&block_expr.block)?;
+            syn::Expr::Block(blk) => {
+                validate_closures_in_block(&blk.block)?;
             }
             syn::Expr::Closure(closure) => {
                 if closure.asyncness.is_some() {
@@ -238,8 +167,8 @@ fn validate_param_pattern(param: &Pat) -> Result<()> {
     }
 }
 
-fn generate_actor_args_impl(input: &DeriveInput) -> TokenStream2 {
-    let name = &input.ident;
+fn generate_actor_args_impl(src: &DeriveInput) -> TokenStream2 {
+    let name = &src.ident;
     let expanded = quote! {
         impl ::theta::actor::ActorArgs for # name { type Actor = Self; async fn initialize(ctx :
         ::theta::context::Context < Self::Actor >, cfg : &Self,) -> Self::Actor { cfg.clone() } }
@@ -252,125 +181,100 @@ fn generate_actor_args_impl(input: &DeriveInput) -> TokenStream2 {
 
 fn generate_actor_impl(mut input: ItemImpl, args: &ActorArgs) -> Result<TokenStream2> {
     let actor_type = extract_actor_type(&input)?;
-    let async_closures = extract_async_closures_from_impl(&input)?;
+    let handlers = extract_async_closures_from_impl(&input, args.protocols)?;
     let view = extract_view(&input)?;
     let enum_ident = generate_enum_message_ident(&actor_type);
-    let param_types: Vec<&TypePath> = async_closures.iter().map(|c| &c.param_type).collect();
-    let variant_idents: Vec<Ident> = async_closures
+    let param_types: Vec<&TypePath> = handlers.iter().map(|c| &c.param_type).collect();
+    let variants: Vec<Ident> = handlers
         .iter()
         .map(|c| generate_enum_message_variant_ident(&c.param_type, enum_ident.span()))
         .collect();
 
     let allow_unused = match &args.feature {
         None => quote! {},
-        Some(feature) => {
-            quote! {
-                #[cfg_attr(not(feature = # feature), allow(unused_variables))]
-            }
-        }
+        Some(feature) => quote! {
+            #[cfg_attr(not(feature = # feature), allow(unused_variables))]
+        },
     };
 
-    let process_msg_impl_ts =
-        generate_process_msg_impl(&variant_idents, args.feature.as_ref(), &allow_unused);
-    let enum_message = generate_enum_message(&enum_ident, &variant_idents, &param_types)?;
+    let ts_dispatch = generate_process_msg_impl(&variants, args.feature.as_ref(), &allow_unused);
+    let enum_message = generate_enum_message(&enum_ident, &variants, &param_types)?;
     #[cfg(feature = "remote")]
-    let from_tagged_bytes_impl =
-        generate_from_tagged_bytes_impl(&enum_ident, &param_types, &variant_idents);
+    let decode_impl = generate_from_tagged_bytes_impl(&enum_ident, &param_types, &variants);
     #[cfg(not(feature = "remote"))]
-    let from_tagged_bytes_impl = quote! {};
-    let message_impls = generate_message_impls(
-        &actor_type,
-        &async_closures,
-        args.feature.as_ref(),
-        &allow_unused,
-    );
-    let into_impls = generate_into_impls(&enum_ident, &param_types, &variant_idents)?;
-
-    let persistent_actor_impl = match &args.snapshot {
-        None => quote! {},
-        Some(SnapshotArg::UseSelf) => {
-            let self_path: TypePath = parse_quote!(# actor_type);
-
-            generate_persistent_actor_impl(&actor_type, &self_path)
-        }
-        Some(SnapshotArg::Explicit(explicit_type)) => {
-            generate_persistent_actor_impl(&actor_type, explicit_type)
-        }
-    };
-
+    let decode_impl = quote! {};
+    let msg_impls =
+        generate_message_impls(&actor_type, &handlers, args.feature.as_ref(), &allow_unused);
+    let into_impls = generate_into_impls(&enum_ident, &param_types, &variants)?;
+    let operations: Vec<_> = handlers
+        .iter()
+        .enumerate()
+        .map(|(tag, hdl)| ProtocolOperation {
+            message_type: &hdl.param_type,
+            return_type: hdl.return_type.as_ref(),
+            tag,
+            attrs: hdl.protocols,
+        })
+        .collect();
+    let proto_impls = generate_actor_protocol_impls(&actor_type, args.protocols, &operations);
     #[cfg(feature = "ts")]
-    let ts_bindings = build_ts_bindings(
-        args,
-        &actor_type,
-        &view,
-        &async_closures,
-        &variant_idents,
-        &enum_ident,
-    );
-
+    let ts_bindings = build_ts_bindings(args, &actor_type, &view, &handlers);
     #[cfg(not(feature = "ts"))]
     let ts_bindings = quote! {};
 
-    input.items.retain(|it| {
-        !matches!(
-            it, ImplItem::Const(c) if c.ident == "_" && (matches!(c.expr, Expr::Block(_))
-            ||matches ! (c.expr, Expr::Closure(_)))
-        )
-    });
+    input
+        .items
+        .retain(|it| !matches!(it, ImplItem::Const(c) if c.ident == "_"));
 
-    let hash_assertion = push_generated_items(
+    let hash_check = push_generated_items(
         &mut input,
         &enum_ident,
         &view,
         &actor_type,
-        process_msg_impl_ts,
+        ts_dispatch,
         args,
     )?;
 
     Ok(quote! {
-        # input # enum_message # from_tagged_bytes_impl # (# message_impls) * # (# into_impls) *
-        # persistent_actor_impl # hash_assertion # ts_bindings
+        # input # enum_message # decode_impl # (# msg_impls) * # (# into_impls) *
+        # proto_impls # hash_check # ts_bindings
     })
 }
 
 #[cfg(feature = "ts")]
 fn build_ts_bindings(
     args: &ActorArgs,
-    actor_type: &Ident,
+    actor: &Ident,
     view: &TypePath,
-    async_closures: &[AsyncClosure],
-    variant_idents: &[Ident],
-    enum_ident: &Ident,
+    handlers: &[AsyncClosure],
 ) -> TokenStream2 {
-    if args.ts {
-        let msg_infos: Vec<crate::ts::TsMsgInfo> = async_closures
-            .iter()
-            .zip(variant_idents.iter())
-            .map(|(closure, variant)| crate::ts::TsMsgInfo {
-                rust_type_name: closure
-                    .param_type
-                    .path
-                    .segments
-                    .last()
-                    .map(|s| s.ident.to_string())
-                    .unwrap_or_default(),
-                variant_ident: variant.clone(),
-                return_type: closure.return_type.clone(),
-            })
-            .collect();
-
-        crate::ts::generate_ts_bindings(actor_type, view, &msg_infos, enum_ident)
-    } else {
-        quote! {}
+    if !args.ts {
+        return quote! {};
     }
+
+    let msgs: Vec<crate::ts::TsMsgInfo> = handlers
+        .iter()
+        .map(|hdl| crate::ts::TsMsgInfo {
+            rust_type_name: hdl
+                .param_type
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            return_type: hdl.return_type.clone(),
+        })
+        .collect();
+
+    crate::ts::generate_ts_bindings(actor, view, &msgs)
 }
 
 fn push_generated_items(
     input: &mut ItemImpl,
     enum_ident: &Ident,
-    view: &TypePath,
+    view_ty: &TypePath,
     actor_type: &Ident,
-    process_msg_impl_ts: TokenStream2,
+    ts_dispatch: TokenStream2,
     args: &ActorArgs,
 ) -> Result<TokenStream2> {
     let mut has_msg_type = false;
@@ -381,11 +285,11 @@ fn push_generated_items(
 
     for item in &input.items {
         match item {
-            ImplItem::Type(t) if t.ident == "Msg" => has_msg_type = true,
-            ImplItem::Type(t) if t.ident == "View" => has_view_type = true,
-            ImplItem::Fn(f) if f.sig.ident == "hash_code" => has_hash_code = true,
-            ImplItem::Fn(f) if f.sig.ident == "process_msg" => has_process_msg = true,
-            ImplItem::Const(c) if c.ident == "IMPL_ID" => has_impl_id = true,
+            ImplItem::Type(attr) if attr.ident == "Msg" => has_msg_type = true,
+            ImplItem::Type(attr) if attr.ident == "View" => has_view_type = true,
+            ImplItem::Fn(meth) if meth.sig.ident == "hash_code" => has_hash_code = true,
+            ImplItem::Fn(meth) if meth.sig.ident == "process_msg" => has_process_msg = true,
+            ImplItem::Const(cnst) if cnst.ident == "IMPL_ID" => has_impl_id = true,
             _ => {}
         }
     }
@@ -395,12 +299,14 @@ fn push_generated_items(
     }
 
     let hash_assertion = if !has_view_type {
-        input.items.push(parse_quote!(type View = # view;));
+        input.items.push(parse_quote!(type View = # view_ty;));
+
         quote! {}
     } else if !has_hash_code {
-        let hash_code_impl = generate_hash_code_impl();
+        let hash_fn = generate_hash_code_impl();
 
-        input.items.push(hash_code_impl);
+        input.items.push(hash_fn);
+
         quote! {
             const _ : () = { fn _assert_hash < T : ::std::hash::Hash > () {} let _ =
             _assert_hash::<# actor_type >; };
@@ -410,7 +316,7 @@ fn push_generated_items(
     };
 
     if !has_process_msg {
-        let item_fn: ImplItem = parse2(process_msg_impl_ts)?;
+        let item_fn: ImplItem = parse2(ts_dispatch)?;
 
         input.items.push(item_fn);
     }
@@ -418,13 +324,13 @@ fn push_generated_items(
     if !has_impl_id {
         #[cfg(feature = "remote")]
         {
-            let uuid_expr = match &args.uuid {
+            let uuid = match &args.uuid {
                 UuidArg::Literal(lit) => quote! { ::theta::__private::uuid::uuid!(#lit) },
                 UuidArg::Const(expr) => quote! { #expr },
             };
 
             input.items.push(parse_quote!(
-                const IMPL_ID: ::theta::remote::base::ActorTypeId = #uuid_expr;
+                const IMPL_ID: ::theta::remote::base::ActorTypeId = #uuid;
             ));
         }
 
@@ -437,25 +343,25 @@ fn push_generated_items(
     Ok(hash_assertion)
 }
 
-fn extract_actor_type(input: &ItemImpl) -> Result<Ident> {
-    let Type::Path(type_path) = &*input.self_ty else {
+fn extract_actor_type(src: &ItemImpl) -> Result<Ident> {
+    let Type::Path(path) = &*src.self_ty else {
         return Err(syn::Error::new_spanned(
-            &input.self_ty,
+            &src.self_ty,
             "Actor type must be a path",
         ));
     };
 
-    let Some(segment) = type_path.path.segments.last() else {
-        return Err(syn::Error::new_spanned(
-            &input.self_ty,
-            "Invalid actor type",
-        ));
+    let Some(seg) = path.path.segments.last() else {
+        return Err(syn::Error::new_spanned(&src.self_ty, "Invalid actor type"));
     };
 
-    Ok(segment.ident.clone())
+    Ok(seg.ident.clone())
 }
 
-fn extract_async_closures_from_impl(input: &ItemImpl) -> Result<Vec<AsyncClosure>> {
+fn extract_async_closures_from_impl(
+    input: &ItemImpl,
+    protocols: ProtocolSet,
+) -> Result<Vec<AsyncClosure>> {
     let mut closures = Vec::new();
 
     for item in &input.items {
@@ -467,15 +373,17 @@ fn extract_async_closures_from_impl(input: &ItemImpl) -> Result<Vec<AsyncClosure
             continue;
         }
 
+        let protocols = parse_behavior_attrs(&const_item.attrs, protocols)?;
+
         match &const_item.expr {
-            syn::Expr::Block(block_expr) => {
-                extract_closures_from_block(&block_expr.block, &mut closures)?;
+            syn::Expr::Block(blk) => {
+                extract_closures_from_block(&blk.block, protocols, &mut closures)?;
             }
             syn::Expr::Closure(closure) => {
                 if closure.asyncness.is_some() {
-                    let async_closure = parse_async_closure(closure)?;
+                    let handler = parse_async_closure(closure, protocols)?;
 
-                    closures.push(async_closure);
+                    closures.push(handler);
                 }
             }
             _ => {
@@ -490,46 +398,54 @@ fn extract_async_closures_from_impl(input: &ItemImpl) -> Result<Vec<AsyncClosure
     Ok(closures)
 }
 
-fn extract_view(input: &ItemImpl) -> Result<TypePath> {
-    for item in &input.items {
-        let syn::ImplItem::Type(type_item) = item else {
+fn extract_view(src: &ItemImpl) -> Result<TypePath> {
+    for item in &src.items {
+        let syn::ImplItem::Type(item) = item else {
             continue;
         };
 
-        if type_item.ident != "View" {
+        if item.ident != "View" {
             continue;
         }
 
-        let Type::Path(type_path) = &type_item.ty else {
+        let Type::Path(path) = &item.ty else {
             return Err(syn::Error::new_spanned(
-                &type_item.ty,
+                &item.ty,
                 "View must be a path type",
             ));
         };
 
-        return Ok(type_path.clone());
+        return Ok(path.clone());
     }
 
     Ok(parse_quote!(::theta::base::Nil))
 }
 
-fn extract_closures_from_block(block: &Block, closures: &mut Vec<AsyncClosure>) -> Result<()> {
+fn extract_closures_from_block(
+    block: &Block,
+    protos: BehaviorProtocolAttrs,
+    closures: &mut Vec<AsyncClosure>,
+) -> Result<()> {
     for stmt in &block.stmts {
         let Stmt::Expr(expr, _) = stmt else { continue };
 
-        extract_closures_from_expr(expr, closures)?;
+        extract_closures_from_expr(expr, protos, closures)?;
     }
 
     Ok(())
 }
 
-fn extract_closures_from_expr(expr: &Expr, closures: &mut Vec<AsyncClosure>) -> Result<()> {
+fn extract_closures_from_expr(
+    expr: &Expr,
+    protos: BehaviorProtocolAttrs,
+    closures: &mut Vec<AsyncClosure>,
+) -> Result<()> {
     match expr {
         Expr::Closure(closure) => {
             if closure.asyncness.is_some() {
-                let async_closure = parse_async_closure(closure)?;
+                let handler = parse_async_closure(closure, protos)?;
 
-                closures.push(async_closure);
+                closures.push(handler);
             }
         }
         _ => {
@@ -540,7 +456,10 @@ fn extract_closures_from_expr(expr: &Expr, closures: &mut Vec<AsyncClosure>) -> 
     Ok(())
 }
 
-fn parse_async_closure(closure: &ExprClosure) -> Result<AsyncClosure> {
+fn parse_async_closure(
+    closure: &ExprClosure,
+    protos: BehaviorProtocolAttrs,
+) -> Result<AsyncClosure> {
     if closure.inputs.len() != 1 {
         return Err(syn::Error::new_spanned(
             closure,
@@ -549,49 +468,50 @@ fn parse_async_closure(closure: &ExprClosure) -> Result<AsyncClosure> {
     }
 
     let param = closure.inputs.first().unwrap();
-    let (param_type, param_pattern) = extract_type_and_pattern(param)?;
+    let (msg_ty, pat) = extract_type_and_pattern(param)?;
 
-    let return_type = match &closure.output {
-        ReturnType::Type(_, ty) => Some((**ty).clone()),
+    let ret_ty = match &closure.output {
+        ReturnType::Type(_, ret) => Some((**ret).clone()),
         ReturnType::Default => None,
     };
 
     let body = match &*closure.body {
-        Expr::Block(block_expr) => block_expr.block.clone(),
+        Expr::Block(blk) => blk.block.clone(),
         other => parse_quote!({ # other }),
     };
 
     Ok(AsyncClosure {
-        param_pattern,
-        param_type,
-        return_type,
+        param_pattern: pat,
+        param_type: msg_ty,
+        return_type: ret_ty,
         body,
+        protocols: protos,
     })
 }
 
 fn extract_type_and_pattern(param: &Pat) -> Result<(TypePath, Pat)> {
     match param {
         Pat::Type(pat_type) => {
-            let Type::Path(type_path) = &*pat_type.ty else {
+            let Type::Path(path) = &*pat_type.ty else {
                 return Err(syn::Error::new_spanned(
                     pat_type,
                     "Parameter type must be a path type",
                 ));
             };
 
-            Ok((type_path.clone(), (*pat_type.pat).clone()))
+            Ok((path.clone(), (*pat_type.pat).clone()))
         }
-        Pat::Struct(pat_struct) => Ok((
+        Pat::Struct(pat) => Ok((
             TypePath {
-                qself: pat_struct.qself.clone(),
-                path: pat_struct.path.clone(),
+                qself: pat.qself.clone(),
+                path: pat.path.clone(),
             },
             param.clone(),
         )),
-        Pat::TupleStruct(pat_tuple_struct) => Ok((
+        Pat::TupleStruct(pat) => Ok((
             TypePath {
-                qself: pat_tuple_struct.qself.clone(),
-                path: pat_tuple_struct.path.clone(),
+                qself: pat.qself.clone(),
+                path: pat.path.clone(),
             },
             param.clone(),
         )),
@@ -603,14 +523,14 @@ fn extract_type_and_pattern(param: &Pat) -> Result<(TypePath, Pat)> {
 }
 
 fn generate_process_msg_impl(
-    message_enum_variant_idents: &[Ident],
+    variants: &[Ident],
     feature: Option<&LitStr>,
     allow_unused: &TokenStream2,
 ) -> TokenStream2 {
-    let match_arms: Vec<_> = message_enum_variant_idents
+    let match_arms: Vec<_> = variants
         .iter()
-        .map(|variant_ident| {
-            let error_handling = {
+        .map(|variant| {
+            let on_error = {
                 quote! {
                     { return ::theta::__private::tracing::error!("failed to serialize result: {e}");
                     }
@@ -630,47 +550,66 @@ fn generate_process_msg_impl(
                     m). await; let _ = tx.send(any_ret); }
                 },
             );
+            let forward = feature_gated(feature, quote! {
+                let any_ret = ::theta::message::Message::<Self>::process_to_any(self, ctx, m).await;
+                if let Some(next) = chain.pop() {
+                    let next_k = if forget {
+                        ::theta::message::Continuation::ForwardForget(chain)
+                    } else {
+                        ::theta::message::Continuation::Forward(chain)
+                    };
+                    let bundled: Box<dyn ::std::any::Any + Send> = Box::new((any_ret, next_k));
+                    let _ = next.send(bundled);
+                }
+            });
             let base_arms = quote! {
                 ::theta::message::Continuation::Nil => { { # tell_arm } }
-                ::theta::message::Continuation::Reply(tx) |
-                ::theta::message::Continuation::Forward(tx) => { { # ask_arm } }
+                ::theta::message::Continuation::Reply(tx) => { { # ask_arm } }
+                ::theta::message::Continuation::Forward(mut chain) => {
+                    let forget = false;
+                    # forward
+                }
+                ::theta::message::Continuation::ForwardForget(mut chain) => {
+                    let forget = true;
+                    # forward
+                }
             };
 
             let remote_arms = if cfg!(feature = "remote") {
-                let bin_reply_arm = feature_gated(
+                let reply = feature_gated(
                     feature,
                     quote! {
                         let bytes = match ::theta::message::Message::< Self
                         >::process_to_bytes(self, ctx, peer.clone(), m). await {
                         ::std::result::Result::Err(e) => #
-                        error_handling::std::result::Result::Ok(bytes) => bytes, }; let _ = reply_tx
+                        on_error::std::result::Result::Ok(bytes) => bytes, }; let _ = reply_tx
                         .send(bytes);
                     },
                 );
-                let bin_forward_arm = feature_gated(
+                let forward = feature_gated(
                     feature,
                     quote! {
                         let bytes = match ::theta::message::Message::< Self
                         >::process_to_bytes(self, ctx, peer.clone(), m). await {
                         ::std::result::Result::Err(e) => #
-                        error_handling::std::result::Result::Ok(bytes) => bytes, }; if let Err(_) =
+                        on_error::std::result::Result::Ok(bytes) => bytes, }; if let Err(_) =
                         tx.send(bytes) {
                         ::theta::__private::tracing::error!("failed to send binary forward"); }
                     },
                 );
 
                 quote! {
-                    ::theta::message::Continuation::BinReply { peer, reply_tx } => { # bin_reply_arm
+                    ::theta::message::Continuation::BinReply { peer, reply_tx } => { # reply
                     } ::theta::message::Continuation::LocalBinForward { peer, tx } |::
                     theta::message::Continuation::RemoteBinForward { peer, tx } => { #
-                    bin_forward_arm }
+                    forward }
                 }
             } else {
                 quote! {}
             };
 
             quote! {
-                # allow_unused Self::Msg::# variant_ident(m) => { match k { # base_arms #
+                # allow_unused Self::Msg::# variant(m) => { match k { # base_arms #
                 remote_arms } }
             }
         })
@@ -684,17 +623,16 @@ fn generate_process_msg_impl(
 }
 
 fn generate_enum_message(
-    enum_ident: &Ident,
-    enum_message_variant_idents: &[Ident],
-    param_types: &[&TypePath],
+    msg_enum: &Ident,
+    tags: &[Ident],
+    msg_tys: &[&TypePath],
 ) -> Result<TokenStream2> {
-    let enum_message_variants =
-        generate_enum_message_variants(enum_message_variant_idents, param_types)?;
+    let defs = generate_enum_message_variants(tags, msg_tys)?;
 
     Ok(quote! {
         #[allow(non_camel_case_types)] #[derive(Debug, Clone,
         ::theta::__private::serde::Serialize, ::theta::__private::serde::Deserialize)] pub enum
-        # enum_ident { # (# enum_message_variants),* }
+        # msg_enum { # (# defs),* }
     })
 }
 
@@ -703,80 +641,78 @@ fn generate_enum_message_ident(name: &Ident) -> Ident {
 }
 
 fn generate_enum_message_variants(
-    variant_idents: &[Ident],
-    param_types: &[&TypePath],
+    variants: &[Ident],
+    msg_tys: &[&TypePath],
 ) -> Result<Vec<Variant>> {
-    variant_idents
+    variants
         .iter()
-        .zip(param_types)
-        .map(|(variant_ident, param_type)| {
+        .zip(msg_tys)
+        .map(|(tag, typ)| {
             Ok(parse_quote! {
-                # variant_ident(# param_type)
+                # tag(# typ)
             })
         })
         .collect()
 }
 
-fn generate_enum_message_variant_ident(ty: &TypePath, span: Span) -> Ident {
+fn generate_enum_message_variant_ident(typ: &TypePath, span: Span) -> Ident {
     let mut joined = String::new();
 
-    for (i, seg) in ty.path.segments.iter().enumerate() {
-        if i > 0 {
+    for (idx, seg) in typ.path.segments.iter().enumerate() {
+        if idx > 0 {
             joined.push(' ');
         }
 
         joined.push_str(&seg.ident.to_string());
     }
 
-    let variant_name = format!("__{}", heck::AsUpperCamelCase(&joined));
+    let name = format!("__{}", heck::AsUpperCamelCase(&joined));
 
-    syn::Ident::new(&variant_name, span)
+    syn::Ident::new(&name, span)
 }
 
 #[cfg(feature = "remote")]
 fn generate_from_tagged_bytes_impl(
-    enum_ident: &Ident,
-    param_types: &[&TypePath],
-    variant_idents: &[Ident],
+    msg_enum: &Ident,
+    msg_tys: &[&TypePath],
+    variants: &[Ident],
 ) -> TokenStream2 {
-    let deserialize_fns: Vec<_> = param_types
+    let decoders: Vec<_> = msg_tys
         .iter()
         .enumerate()
-        .map(|(i, param_type)| {
-            let variant_ident = &variant_idents[i];
+        .map(|(i, typ)| {
+            let tag = &variants[i];
 
             quote! {
-                |bytes| ::theta::__private::postcard::from_bytes::<# param_type > (bytes).map(|m| #
-                enum_ident::# variant_ident(m))
+                |bytes| ::theta::__private::postcard::from_bytes::<# typ > (bytes).map(|m| #
+                msg_enum::# tag(m))
             }
         })
         .collect();
-    let deserialize_fns = quote! {
-        const DESERIALIZE_FNS : &[fn (&[u8]) -> Result <# enum_ident,
-        ::theta::__private::postcard::Error >] = &[# (# deserialize_fns),*];
+    let decoders = quote! {
+        const DESERIALIZE_FNS : &[fn (&[u8]) -> Result <# msg_enum,
+        ::theta::__private::postcard::Error >] = &[# (# decoders),*];
     };
 
     quote! {
-        impl ::theta::remote::serde::FromTaggedBytes for # enum_ident { fn from(tag :
+        impl ::theta::remote::serde::FromTaggedBytes for # msg_enum { fn from(tag :
         ::theta::remote::base::Tag, bytes : &[u8]) -> Result < Self,
-        ::theta::__private::postcard::Error > { # deserialize_fns let Some(deserialize_fn) =
+        ::theta::__private::postcard::Error > { # decoders let Some(deserialize_fn) =
         DESERIALIZE_FNS.get(tag as usize) else { return
         Err(::theta::__private::postcard::Error::SerdeDeCustom); }; deserialize_fn(bytes) } }
     }
 }
 
 fn generate_message_impls(
-    actor_ident: &Ident,
-    async_closures: &[AsyncClosure],
+    actor: &Ident,
+    handlers: &[AsyncClosure],
     feature: Option<&LitStr>,
-    allow_unused: &TokenStream2,
+    allow: &TokenStream2,
 ) -> Vec<TokenStream2> {
-    async_closures
+    handlers
         .iter()
         .enumerate()
-        .map(|(i, closure)| {
-            generate_single_message_impl(actor_ident, closure, i, feature, allow_unused)
-        })
+        .map(|(i, hdl)| generate_single_message_impl(actor, hdl, i, feature, allow))
         .collect()
 }
 
@@ -788,27 +724,22 @@ fn generate_single_message_impl(
     allow_unused: &TokenStream2,
 ) -> TokenStream2 {
     let param_type = &closure.param_type;
-    let param_pattern = &closure.param_pattern;
+    let msg_pattern = &closure.param_pattern;
     let stmts = replace_self_with_state(&closure.body).stmts;
 
     let return_type = match &closure.return_type {
-        None => {
-            quote! {
-                ()
-            }
-        }
-        Some(ty) => {
-            quote! {
-                # ty
-            }
-        }
+        None => quote! {
+            ()
+        },
+        Some(typ) => quote! {
+            # typ
+        },
     };
 
     #[cfg(feature = "remote")]
     let tag_const = {
-        // FIXME: ad-hoc polymorphism redesign planned — handler index exceeds u32 only if > 4B handlers
-        #[allow(clippy::cast_possible_truncation)]
-        let idx = Literal::u32_suffixed(index as u32);
+        let idx =
+            Literal::u32_suffixed(u32::try_from(index).expect("actor message tag exceeds u32"));
 
         quote! {
             const TAG : ::theta::remote::base::Tag = # idx;
@@ -817,14 +748,12 @@ fn generate_single_message_impl(
 
     #[cfg(not(feature = "remote"))]
     let tag_const = {
-        // FIXME: ad-hoc polymorphism redesign planned — handler index exceeds u32 only if > 4B handlers
-        #[allow(clippy::cast_possible_truncation)]
-        let _idx = Literal::u32_suffixed(index as u32);
+        let _ = index;
 
         quote! {}
     };
 
-    let feature_gated_body = feature_gated(
+    let gated_body = feature_gated(
         feature,
         quote! {
             # (# stmts) *
@@ -834,9 +763,9 @@ fn generate_single_message_impl(
     quote! {
         impl ::theta::message::Message <# actor_ident > for # param_type { type Return = #
         return_type; # tag_const # allow_unused fn process(state : &mut # actor_ident, ctx : &::
-        theta::context::Context <# actor_ident >, # param_pattern : Self,) -> impl
+        theta::context::Context <# actor_ident >, # msg_pattern : Self,) -> impl
         ::std::future::Future < Output = Self::Return > + Send { async move { #
-        feature_gated_body } } }
+        gated_body } } }
     }
 }
 
@@ -844,44 +773,44 @@ fn replace_self_with_state(block: &Block) -> Block {
     struct SelfReplacer;
 
     impl SelfReplacer {
-        fn replace_tokens_in_stream(tokens: TokenStream2) -> TokenStream2 {
-            let mut result = TokenStream2::new();
+        fn replace_tokens_in_stream(toks: TokenStream2) -> TokenStream2 {
+            let mut res = TokenStream2::new();
 
-            let tokens_iter = tokens.into_iter();
+            let iter = toks.into_iter();
 
-            for token in tokens_iter {
-                match token {
+            for tok in iter {
+                match tok {
                     TokenTree::Ident(ident) if ident == "self" => {
-                        result.extend(std::iter::once(TokenTree::Ident(proc_macro2::Ident::new(
+                        res.extend(std::iter::once(TokenTree::Ident(proc_macro2::Ident::new(
                             "state",
                             ident.span(),
                         ))));
                     }
                     TokenTree::Group(group) => {
-                        let replaced_stream = Self::replace_tokens_in_stream(group.stream());
+                        let stream = Self::replace_tokens_in_stream(group.stream());
 
-                        result.extend(std::iter::once(TokenTree::Group(proc_macro2::Group::new(
+                        res.extend(std::iter::once(TokenTree::Group(proc_macro2::Group::new(
                             group.delimiter(),
-                            replaced_stream,
+                            stream,
                         ))));
                     }
                     other => {
-                        result.extend(std::iter::once(other));
+                        res.extend(std::iter::once(other));
                     }
                 }
             }
 
-            result
+            res
         }
     }
 
     impl Fold for SelfReplacer {
         fn fold_stmt(&mut self, stmt: Stmt) -> Stmt {
             match stmt {
-                Stmt::Macro(mut stmt_macro) => {
-                    stmt_macro.mac.tokens = Self::replace_tokens_in_stream(stmt_macro.mac.tokens);
+                Stmt::Macro(mut mac) => {
+                    mac.mac.tokens = Self::replace_tokens_in_stream(mac.mac.tokens);
 
-                    Stmt::Macro(stmt_macro)
+                    Stmt::Macro(mac)
                 }
                 other => fold_stmt(self, other),
             }
@@ -889,31 +818,26 @@ fn replace_self_with_state(block: &Block) -> Block {
 
         fn fold_expr(&mut self, expr: Expr) -> Expr {
             match expr {
-                Expr::Path(mut expr_path) if expr_path.path.is_ident("self") => {
-                    expr_path.path = parse_quote!(state);
+                Expr::Path(mut path) if path.path.is_ident("self") => {
+                    path.path = parse_quote!(state);
 
-                    Expr::Path(expr_path)
+                    Expr::Path(path)
                 }
-                Expr::Field(mut expr_field) => {
-                    expr_field.base = Box::new(self.fold_expr(*expr_field.base));
+                Expr::Field(mut field) => {
+                    field.base = Box::new(self.fold_expr(*field.base));
 
-                    Expr::Field(expr_field)
+                    Expr::Field(field)
                 }
-                Expr::MethodCall(mut expr_method_call) => {
-                    expr_method_call.receiver =
-                        Box::new(self.fold_expr(*expr_method_call.receiver));
-                    expr_method_call.args = expr_method_call
-                        .args
-                        .into_iter()
-                        .map(|arg| self.fold_expr(arg))
-                        .collect();
+                Expr::MethodCall(mut call) => {
+                    call.receiver = Box::new(self.fold_expr(*call.receiver));
+                    call.args = call.args.into_iter().map(|a| self.fold_expr(a)).collect();
 
-                    Expr::MethodCall(expr_method_call)
+                    Expr::MethodCall(call)
                 }
-                Expr::Macro(mut expr_macro) => {
-                    expr_macro.mac.tokens = Self::replace_tokens_in_stream(expr_macro.mac.tokens);
+                Expr::Macro(mut mac) => {
+                    mac.mac.tokens = Self::replace_tokens_in_stream(mac.mac.tokens);
 
-                    Expr::Macro(expr_macro)
+                    Expr::Macro(mac)
                 }
                 other => fold_expr(self, other),
             }
@@ -926,39 +850,30 @@ fn replace_self_with_state(block: &Block) -> Block {
 }
 
 fn generate_into_impls(
-    enum_ident: &Ident,
-    param_types: &[&TypePath],
-    variant_idents: &[Ident],
+    msg_enum: &Ident,
+    msg_tys: &[&TypePath],
+    variants: &[Ident],
 ) -> Result<Vec<TokenStream2>> {
-    param_types
+    msg_tys
         .iter()
-        .zip(variant_idents)
-        .map(|(param_type, variant_ident)| {
+        .zip(variants)
+        .map(|(typ, tag)| {
             Ok(quote! {
-                impl From <# param_type > for # enum_ident { fn from(msg : # param_type) -> Self
-                { Self::# variant_ident(msg) } }
+                impl From <# typ > for # msg_enum { fn from(msg : # typ) -> Self
+                { Self::# tag(msg) } }
             })
         })
         .collect()
 }
 
-fn generate_persistent_actor_impl(actor_type: &Ident, snapshot_type: &TypePath) -> TokenStream2 {
-    quote! {
-        impl ::theta::persistence::persistent_actor::PersistentActor for # actor_type { type
-        Snapshot = # snapshot_type; type RuntimeArgs = (); type ActorArgs = # snapshot_type; fn
-        persistent_args(snapshot : Self::Snapshot, _runtime_args : Self::RuntimeArgs,) ->
-        Self::ActorArgs { snapshot } }
-    }
-}
-
-fn feature_gated(feature: Option<&LitStr>, token: TokenStream2) -> TokenStream2 {
-    if let Some(feature_name) = feature {
+fn feature_gated(feature: Option<&LitStr>, tok: TokenStream2) -> TokenStream2 {
+    if let Some(feature) = feature {
         quote! {
-            #[cfg(feature = # feature_name)] return { # token }; #[cfg(not(feature = #
-            feature_name))] ::std::unimplemented!("available with '#feature_name' feature")
+            #[cfg(feature = # feature)] return { # tok }; #[cfg(not(feature = #
+            feature))] ::std::unimplemented!("available with '#feature_name' feature")
         }
     } else {
-        token
+        tok
     }
 }
 
@@ -967,5 +882,67 @@ fn generate_hash_code_impl() -> ImplItem {
         fn hash_code(&self) -> u64 { let mut hasher =
         ::theta::__private::ahash::AHasher::default(); ::std::hash::Hash::hash(self, &mut
         hasher); ::std::hash::Hasher::finish(&hasher) }
+    }
+}
+
+impl syn::parse::Parse for ActorArgs {
+    fn parse(input: syn::parse::ParseStream) -> Result<Self> {
+        let uuid = if input.peek(LitStr) {
+            UuidArg::Literal(input.parse::<LitStr>()?)
+        } else {
+            UuidArg::Const(input.parse::<Expr>()?)
+        };
+
+        let mut protocols = ProtocolSet::default();
+        let mut feature = None;
+        let mut ts = false;
+
+        while input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+
+            if input.is_empty() {
+                break;
+            }
+
+            if !input.peek(Ident) {
+                continue;
+            }
+
+            let ident: Ident = input.parse()?;
+
+            match ident.to_string().as_str() {
+                "http" => protocols.http = true,
+                "mcp" => protocols.mcp = true,
+                "no_http" => protocols.http = false,
+                "no_mcp" => protocols.mcp = false,
+                "feature" => {
+                    if !input.peek(Token![=]) {
+                        return Err(syn::Error::new_spanned(
+                            ident,
+                            "Expected 'feature = \"name\"'",
+                        ));
+                    }
+
+                    input.parse::<Token![=]>()?;
+                    feature = Some(input.parse::<LitStr>()?);
+                }
+                "ts" => {
+                    ts = true;
+                }
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        ident,
+                        "Expected 'feature', 'ts', 'http', 'mcp', 'no_http', or 'no_mcp'",
+                    ));
+                }
+            }
+        }
+
+        Ok(Self {
+            uuid,
+            protocols,
+            feature,
+            ts,
+        })
     }
 }
