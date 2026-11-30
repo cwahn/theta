@@ -15,6 +15,11 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -Dwarnings
 
+# Explicit bash adds -o pipefail, so publish errors piped through tee fail the step.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   validate:
     name: Validate Confirmation
