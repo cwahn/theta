@@ -48,32 +48,29 @@ async fn main() -> anyhow::Result<()> {
     let ctx = RootContext::init_local();
     let actor = ctx.spawn(SomeActor);
 
-    info!("result::Err returned from `tell` will be printed out as tracing::error");
+    actor.send(ErrorResult).forget()?;
+    info!("fire-and-forget reports enqueue success, not the handler result");
 
-    info!("three lines of error expected");
+    let timeout = Duration::from_secs(1);
+    let value = actor.send(NoError).timeout(timeout).await?;
+    info!(value, "caller received a successful reply");
 
-    let _ = actor.send(NoError).forget();
-    let _ = actor.send(ErrorResult).forget();
-    let _ = actor.send(DisplayResult).forget();
-    let _ = actor.send(NoneDisplayResult).forget();
-
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-    info!("`ask` does not log error, it should be handled by caller");
-
-    let _ = actor.send(NoError).timeout(Duration::from_secs(1)).await?;
-    let _ = actor
+    let err = actor
         .send(ErrorResult)
-        .timeout(Duration::from_secs(1))
-        .await;
-    let _ = actor
+        .timeout(timeout)
+        .await?
+        .expect_err("handler should return SimpleError");
+    let text = actor
         .send(DisplayResult)
-        .timeout(Duration::from_secs(1))
-        .await;
-    let _ = actor
+        .timeout(timeout)
+        .await?
+        .expect_err("handler should return a string error");
+    let unit = actor
         .send(NoneDisplayResult)
-        .timeout(Duration::from_secs(1))
-        .await;
+        .timeout(timeout)
+        .await?
+        .expect_err("handler should return a unit error");
+    info!(%err, %text, ?unit, "caller received handler errors");
 
     Ok(())
 }
