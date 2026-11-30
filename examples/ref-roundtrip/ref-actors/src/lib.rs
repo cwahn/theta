@@ -120,7 +120,7 @@ pub struct DepotState {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ActorArgs)]
 pub struct Depot {
-    /// Live Item refs — skipped in serde so spawnDepot({}) works from TS.
+    /// Live `Item` refs — skipped in serde so `spawnDepot({})` works from TS.
     #[serde(skip)]
     pub items: Vec<ActorRef<Item>>,
 }

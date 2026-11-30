@@ -286,7 +286,7 @@ pub async fn timeout<F: Future>(
 }
 
 #[cfg(wasm_browser)]
-pub(crate) fn spawn<F>(future: F)
+pub fn spawn<F>(future: F)
 where
     F: Future<Output = ()> + 'static,
 {
@@ -294,7 +294,7 @@ where
 }
 
 #[cfg(wasm_browser)]
-pub(crate) async fn timeout<F: Future>(
+pub async fn timeout<F: Future>(
     duration: std::time::Duration,
     future: F,
 ) -> Result<F::Output, Elapsed> {

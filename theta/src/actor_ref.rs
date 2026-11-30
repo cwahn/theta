@@ -737,7 +737,7 @@ where
     }
 
     pub fn upgrade(&self) -> Option<ActorRef<A>> {
-        self.0.upgrade().map(|t| ActorRef(t))
+        self.0.upgrade().map(ActorRef)
     }
 }
 

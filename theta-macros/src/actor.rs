@@ -260,8 +260,7 @@ fn build_ts_bindings(
                 .path
                 .segments
                 .last()
-                .map(|s| s.ident.to_string())
-                .unwrap_or_default(),
+                .map_or_default(|s| s.ident.to_string()),
             return_type: hdl.return_type.clone(),
         })
         .collect();

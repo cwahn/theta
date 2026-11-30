@@ -2,7 +2,7 @@
 //!
 //! # Output when `#[actor]` specifies `ts`
 //! - `typescript_custom_section` with TS type definitions
-//! - `{Actor}Ref` wasm-bindgen class (send primitives, prep, initStream)
+//! - `{Actor}Ref` wasm-bindgen class (send primitives, prep, `initStream`)
 //! - Free functions for spawning, lookup (local or remote), and binding
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};

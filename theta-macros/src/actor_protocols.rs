@@ -3,26 +3,26 @@ use quote::quote;
 use syn::{Attribute, Error, Ident, LitStr, Meta, Result, Type, TypePath, punctuated::Punctuated};
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct ProtocolSet {
+pub struct ProtocolSet {
     pub(super) http: bool,
     pub(super) mcp: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct BehaviorProtocolAttrs {
+pub struct BehaviorProtocolAttrs {
     pub(super) http: bool,
     pub(super) mcp: bool,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ProtocolOperation<'a> {
+pub struct ProtocolOperation<'a> {
     pub(super) message_type: &'a TypePath,
     pub(super) return_type: Option<&'a Type>,
     pub(super) tag: usize,
     pub(super) attrs: BehaviorProtocolAttrs,
 }
 
-pub(super) fn parse_behavior_attrs(
+pub fn parse_behavior_attrs(
     attrs: &[Attribute],
     actor: ProtocolSet,
 ) -> Result<BehaviorProtocolAttrs> {
@@ -87,7 +87,7 @@ pub(super) fn parse_behavior_attrs(
     Ok(behavior)
 }
 
-pub(super) fn generate_actor_protocol_impls(
+pub fn generate_actor_protocol_impls(
     actor_ident: &Ident,
     flags: ProtocolSet,
     operations: &[ProtocolOperation<'_>],

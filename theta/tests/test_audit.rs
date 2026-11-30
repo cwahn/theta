@@ -3,18 +3,18 @@
 //! Regression tests for bugs found across two audit rounds.
 //!
 //! ## Audit 1 (P0 / P1)
-//! - P0 #1: terminate() passes ExitCode::Terminated
-//! - P0 #2: RootContext::terminate() handles Terminate without panic
-//! - P0 #3: ask().timeout().await compiles and works
-//! - P0 #4: panic_msg handles non-string panic payloads
-//! - P1 #5: sig_rx.recv().unwrap() — not a real bug
-//! - P1 #6: parent_hdl ChildDropped send — not a real bug
+//! - P0 #1: `terminate()` passes `ExitCode::Terminated`
+//! - P0 #2: `RootContext::terminate()` handles `Terminate` without panic
+//! - P0 #3: `send(...).timeout(...).await` compiles and works
+//! - P0 #4: `panic_msg` handles non-string panic payloads
+//! - P1 #5: `sig_rx.recv().unwrap()` — not a real bug
+//! - P1 #6: `parent_hdl` sends `ChildDropped` — not a real bug
 //! - P1 #7: root escalation handling
 //!
 //! ## Audit 2
-//! - Bug #1: Init-failure deadlocks parent (wait_signal drops ack sender)
-//! - Bug #2: RootContext::terminate() returns before children finish
-//! - Bug #3: Lazy cleanup of dead WeakActorHdl in child_hdls
+//! - Bug #1: Init-failure deadlocks parent (`wait_signal` drops ack sender)
+//! - Bug #2: `RootContext::terminate()` returns before children finish
+//! - Bug #3: Lazy cleanup of dead `WeakActorHdl` in `child_hdls`
 
 use std::sync::{
     Arc, Once,
@@ -162,7 +162,7 @@ impl Actor for ParentActor {
 // Audit 1 — tests
 // ============================================================
 
-/// P0 #1: terminate() should pass ExitCode::Terminated
+/// P0 #1: `terminate()` should pass `ExitCode::Terminated`
 #[tokio::test]
 async fn p0_1_terminate_should_pass_exit_code_terminated() {
     init_tracing();
@@ -188,7 +188,7 @@ async fn p0_1_terminate_should_pass_exit_code_terminated() {
     );
 }
 
-/// P0 #2: RootContext should handle Terminate signal without panic
+/// P0 #2: `RootContext` should handle the `Terminate` signal without panic
 #[tokio::test]
 async fn p0_2_root_context_terminate_should_not_panic() {
     init_tracing();
@@ -198,7 +198,7 @@ async fn p0_2_root_context_terminate_should_not_panic() {
     ctx.terminate().await;
 }
 
-/// P0 #3: ask().timeout().await should compile and work
+/// P0 #3: `send(...).timeout(...).await` should compile and work
 #[tokio::test]
 async fn p0_3_ask_timeout_should_compile_and_work() {
     init_tracing();
@@ -212,7 +212,7 @@ async fn p0_3_ask_timeout_should_compile_and_work() {
     assert_eq!(result.unwrap(), 42);
 }
 
-/// P0 #4: panic_msg should handle non-string panic payloads
+/// P0 #4: `panic_msg` should handle non-string panic payloads
 #[tokio::test]
 async fn p0_4_panic_msg_should_handle_non_string_payloads() {
     init_tracing();
@@ -232,7 +232,7 @@ async fn p0_4_panic_msg_should_handle_non_string_payloads() {
     );
 }
 
-/// P1 #5: sig_rx.recv().unwrap() — NOT a real bug
+/// P1 #5: `sig_rx.recv().unwrap()` — NOT a real bug
 #[tokio::test]
 async fn p1_5_sig_rx_unwrap_cannot_be_triggered() {
     init_tracing();
@@ -242,7 +242,7 @@ async fn p1_5_sig_rx_unwrap_cannot_be_triggered() {
     ctx.terminate().await;
 }
 
-/// P1 #6: parent_hdl ChildDropped send — NOT a real bug
+/// P1 #6: `parent_hdl` sends `ChildDropped` — NOT a real bug
 #[tokio::test]
 async fn p1_6_drop_lifecycle_child_dropped_send_works() {
     init_tracing();
