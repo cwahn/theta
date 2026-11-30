@@ -65,12 +65,12 @@ async fn main() -> anyhow::Result<()> {
         .timeout(timeout)
         .await?
         .expect_err("handler should return a string error");
-    let unit = actor
+    actor
         .send(NoneDisplayResult)
         .timeout(timeout)
         .await?
         .expect_err("handler should return a unit error");
-    info!(%err, %text, ?unit, "caller received handler errors");
+    info!(%err, %text, unit = ?(), "caller received handler errors");
 
     Ok(())
 }

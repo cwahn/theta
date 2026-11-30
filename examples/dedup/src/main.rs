@@ -175,19 +175,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn parse_keys(args: &[String]) -> anyhow::Result<(SecretKey, PublicKey, Option<SecretKey>)> {
-    if args.len() != 3 {
-        info!("Parent process mode - generating keys...");
-
-        let parent_secret = SecretKey::generate();
-        let child_secret = SecretKey::generate();
-        let parent_public = parent_secret.public();
-        let child_public = child_secret.public();
-
-        info!("Generated parent key: {}", parent_public);
-        info!("Generated child key: {}", child_public);
-
-        Ok((parent_secret, child_public, Some(child_secret)))
-    } else {
+    if args.len() == 3 {
         info!("Child process mode - using provided keys");
         info!("Received args[1] (other's public key): {}", &args[1]);
         info!(
@@ -212,6 +200,18 @@ fn parse_keys(args: &[String]) -> anyhow::Result<(SecretKey, PublicKey, Option<S
         );
 
         Ok((our_secret_key, other_public_key, None))
+    } else {
+        info!("Parent process mode - generating keys...");
+
+        let parent_secret = SecretKey::generate();
+        let child_secret = SecretKey::generate();
+        let parent_public = parent_secret.public();
+        let child_public = child_secret.public();
+
+        info!("Generated parent key: {}", parent_public);
+        info!("Generated child key: {}", child_public);
+
+        Ok((parent_secret, child_public, Some(child_secret)))
     }
 }
 
