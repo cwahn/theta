@@ -132,6 +132,16 @@ pub(crate) struct Monitor<A: Actor> {
     pub(crate) monitors: Vec<UpdateTx<A>>,
 }
 
+/// Subscribe to an actor by local name, actor UUID, or `iroh://` address.
+///
+/// # Errors
+///
+/// Returns an error if the target is invalid or unavailable, the subscription
+/// is rejected, or the remote handshake fails.
+///
+/// # Panics
+///
+/// Panics if resolving a UUID or remote address before the local peer is initialized.
 #[cfg(all(feature = "monitor", feature = "remote"))]
 pub async fn monitor<A: Actor>(
     target: impl AsRef<str>,
@@ -156,6 +166,11 @@ pub async fn monitor<A: Actor>(
 }
 
 /// Subscribe to a local actor by bound name or actor UUID.
+///
+/// # Errors
+///
+/// Returns an error if the identifier is invalid, no matching actor is
+/// registered, or its signal channel is closed.
 pub fn monitor_local<A: Actor>(ident: impl AsRef<str>) -> Result<UpdateRx<A>, MonitorError> {
     let ident = parse_ident(ident.as_ref())?;
     let hdl = local_monitor_hdl::<A>(ident)?;
@@ -163,6 +178,12 @@ pub fn monitor_local<A: Actor>(ident: impl AsRef<str>) -> Result<UpdateRx<A>, Mo
     monitor_local_hdl(&hdl)
 }
 
+/// Register an update sender for a local actor UUID.
+///
+/// # Errors
+///
+/// Returns an error if the UUID is not registered or the actor's signal
+/// channel is closed.
 pub fn monitor_local_id<A: Actor>(actor_id: ActorId, tx: UpdateTx<A>) -> Result<(), MonitorError> {
     let hdl = HDLS
         .get(&actor_id)
@@ -173,6 +194,10 @@ pub fn monitor_local_id<A: Actor>(actor_id: ActorId, tx: UpdateTx<A>) -> Result<
 }
 
 /// Subscribe to the actor attached to a local signal handle.
+///
+/// # Errors
+///
+/// Returns [`MonitorError::SigSendError`] if the actor's signal channel is closed.
 pub fn monitor_local_hdl<A: Actor>(hdl: &ActorHdl) -> Result<UpdateRx<A>, MonitorError> {
     let (tx, rx) = unbounded::<Update<A>>();
 
@@ -182,6 +207,16 @@ pub fn monitor_local_hdl<A: Actor>(hdl: &ActorHdl) -> Result<UpdateRx<A>, Monito
     Ok(rx)
 }
 
+/// Register an update sender for an actor on a remote peer.
+///
+/// # Errors
+///
+/// Returns an error if the peer rejects the subscription, the handshake times
+/// out, or the request or response cannot be transferred or decoded.
+///
+/// # Panics
+///
+/// Panics if the local peer has not been initialized.
 #[cfg(all(feature = "monitor", feature = "remote"))]
 pub async fn monitor_remote<A: Actor>(
     ident: Ident,
@@ -193,6 +228,16 @@ pub async fn monitor_remote<A: Actor>(
     peer.monitor(ident, tx).await
 }
 
+/// Register an update sender for an actor UUID on a remote peer.
+///
+/// # Errors
+///
+/// Returns an error if the peer rejects the subscription, the handshake times
+/// out, or the request or response cannot be transferred or decoded.
+///
+/// # Panics
+///
+/// Panics if the local peer has not been initialized.
 #[cfg(all(feature = "monitor", feature = "remote"))]
 pub async fn monitor_remote_id<A: Actor>(
     actor_id: ActorId,

@@ -170,8 +170,19 @@ fn validate_param_pattern(param: &Pat) -> Result<()> {
 fn generate_actor_args_impl(src: &DeriveInput) -> TokenStream2 {
     let name = &src.ident;
     let expanded = quote! {
-        impl ::theta::actor::ActorArgs for # name { type Actor = Self; async fn initialize(ctx :
-        ::theta::context::Context < Self::Actor >, cfg : &Self,) -> Self::Actor { cfg.clone() } }
+        impl ::theta::actor::ActorArgs for #name {
+            type Actor = Self;
+
+            fn initialize(
+                ctx: ::theta::context::Context<Self::Actor>,
+                cfg: &Self,
+            ) -> impl ::core::future::Future<Output = Self::Actor> + Send + ::core::panic::UnwindSafe {
+                async move {
+                    let _ctx = ctx;
+                    cfg.clone()
+                }
+            }
+        }
         impl ::core::convert::From <&# name > for # name { fn from(actor : &# name) -> Self { actor
         .clone() } }
     };

@@ -8,7 +8,7 @@ use theta_flume::{Receiver, Sender, WeakSender};
 use {
     crate::remote::{
         base::Tag,
-        peer::{PEER, Peer},
+        peer::{Peer, ScopedPeer},
     },
     serde::{Deserialize, Serialize},
 };
@@ -40,6 +40,11 @@ pub trait Message<A: Actor>: Debug + Send + Into<A::Msg> + 'static {
         async move { Box::new(Self::process(state, ctx, msg).await) as Box<dyn Any + Send> }
     }
 
+    /// Process a message and encode the reply for the supplied peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the serialization error if the handler's reply cannot be encoded.
     #[cfg(feature = "remote")]
     fn process_to_bytes(
         state: &mut A,
@@ -50,7 +55,7 @@ pub trait Message<A: Actor>: Debug + Send + Into<A::Msg> + 'static {
         async move {
             let ret = Self::process(state, ctx, msg).await;
 
-            PEER.sync_scope(peer, || postcard::to_stdvec(&ret))
+            ScopedPeer.sync_scope(peer, || postcard::to_stdvec(&ret))
         }
     }
 }
@@ -163,7 +168,7 @@ impl From<Signal> for InternalSignal {
 }
 
 impl Continuation {
-    pub fn reply(tx: OneShotAny) -> Self {
+    pub const fn reply(tx: OneShotAny) -> Self {
         Self::Reply(tx)
     }
 

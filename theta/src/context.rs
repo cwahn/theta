@@ -180,6 +180,11 @@ impl RootContext {
     /// # Return
     ///
     /// `RootContext` with remote communication enabled.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the local peer is already initialized or, on native targets,
+    /// if called outside a Tokio runtime.
     #[cfg(feature = "remote")]
     pub fn init(endpoint: Endpoint) -> Self {
         LocalPeer::init(endpoint);
@@ -192,6 +197,10 @@ impl RootContext {
     /// # Return
     ///
     /// `RootContext` for local actor system operations.
+    ///
+    /// # Panics
+    ///
+    /// Panics on native targets if called outside a Tokio runtime.
     pub fn init_local() -> Self {
         Self::default()
     }
@@ -201,6 +210,10 @@ impl RootContext {
     /// # Return
     ///
     /// `PublicKey` for this node's identity in remote operations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the local peer has not been initialized.
     #[cfg(feature = "remote")]
     pub fn public_key(&self) -> PublicKey {
         LocalPeer::inst().public_key()
@@ -213,6 +226,10 @@ impl RootContext {
     /// - Checking connection type via [`Endpoint::remote_info`]
     /// - Monitoring path changes on connections
     /// - Retrieving the endpoint's address with [`Endpoint::addr`]
+    ///
+    /// # Panics
+    ///
+    /// Panics if the local peer has not been initialized.
     ///
     /// [`Endpoint`]: iroh::Endpoint
     /// [`Endpoint::remote_info`]: iroh::Endpoint::remote_info

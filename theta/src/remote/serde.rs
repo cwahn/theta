@@ -14,11 +14,17 @@ use crate::{
     message::{Continuation, OneShotAny},
     remote::{
         base::Tag,
-        peer::{LocalPeer, PEER, Peer, relay_chain},
+        peer::{LocalPeer, Peer, ScopedPeer, relay_chain},
     },
 };
 
 pub trait FromTaggedBytes: Sized {
+    /// Decode a message payload using its wire tag.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tag is unknown or the bytes do not decode as
+    /// the message type associated with that tag.
     fn from(tag: Tag, bytes: &[u8]) -> Result<Self, postcard::Error>;
 }
 
@@ -67,7 +73,7 @@ fn forward_into_k(
     let (cont, reply_rx) = Continuation::bin_reply(peer.clone());
     let peer = peer.clone();
 
-    compat::spawn(PEER.scope(peer.clone(), async move {
+    compat::spawn(ScopedPeer.scope(peer.clone(), async move {
         let Ok(bytes) = reply_rx.await else {
             return warn!("forward_into_k: actor reply oneshot cancelled");
         };
@@ -89,7 +95,7 @@ impl<A: Actor> From<&ActorRef<A>> for ActorRefDto {
                 Self::Second { actor_id }
             }
             Some(key) => {
-                if PEER.with(|p| p.public_key() == key) {
+                if ScopedPeer.with(|p| p.public_key() == key) {
                     Self::First { actor_id }
                 } else {
                     Self::Third {
@@ -108,7 +114,7 @@ impl<A: Actor> Serialize for ActorRef<A> {
     where
         S: Serializer,
     {
-        match PEER.try_get() {
+        match ScopedPeer.try_get() {
             None => self.id().serialize(ser),
             Some(_) => ActorRefDto::from(self).serialize(ser),
         }
@@ -121,7 +127,7 @@ impl<A: Actor + TsActor> Serialize for ActorRef<A> {
     where
         S: Serializer,
     {
-        match PEER.try_get() {
+        match ScopedPeer.try_get() {
             None => {
                 let wasm = <A::WasmRef as TsActorRef<A>>::from_ref(self.clone());
                 let js_val: wasm_bindgen::JsValue = wasm.into();
@@ -139,7 +145,7 @@ impl<'de, A: Actor> Deserialize<'de> for ActorRef<A> {
     where
         D: Deserializer<'de>,
     {
-        match PEER.try_get() {
+        match ScopedPeer.try_get() {
             None => {
                 let actor_id = ActorId::deserialize(deser)?;
 
@@ -161,7 +167,7 @@ impl<'de, A: Actor + TsActor> Deserialize<'de> for ActorRef<A> {
     where
         D: Deserializer<'de>,
     {
-        match PEER.try_get() {
+        match ScopedPeer.try_get() {
             Some(_) => ActorRefDto::deserialize(deser)?.try_into().map_err(|e| {
                 Error::custom(format!(
                     "failed to construct ActorRef from ActorRefDto: {e}"
@@ -186,7 +192,7 @@ impl<A: Actor> TryFrom<ActorRefDto> for ActorRef<A> {
         match dto {
             ActorRefDto::First { actor_id } => Ok(Self::lookup_local_impl(actor_id.as_bytes())?),
             ActorRefDto::Second { actor_id } => {
-                match LocalPeer::inst().get_or_import_actor::<A>(actor_id, || PEER.get()) {
+                match LocalPeer::inst().get_or_import_actor::<A>(actor_id, || ScopedPeer.get()) {
                     None => Err(BindingError::DowncastError),
                     Some(actor) => Ok(actor),
                 }
@@ -239,7 +245,7 @@ impl Continuation {
             let remote_key = match LocalPeer::inst().get_import_public_key(&info.actor_id) {
                 None => Some(LocalPeer::inst().public_key()),
                 Some(key) => {
-                    if PEER.with(|p| p.public_key() == key) {
+                    if ScopedPeer.with(|p| p.public_key() == key) {
                         None
                     } else {
                         Some(key)

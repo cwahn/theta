@@ -32,7 +32,7 @@ use {
         remote::{
             base::{ActorTypeId, Tag, parse_url},
             network::{RecvFrameExt, SendFrameExt},
-            peer::{LocalPeer, PEER, Peer, relay_chain},
+            peer::{LocalPeer, Peer, ScopedPeer, relay_chain},
             serde::{ActorRefDto, ContinuationDto, FromTaggedBytes, MsgPackDto},
         },
     },
@@ -75,6 +75,12 @@ use crate::{
 pub trait AnyActorRef: Debug + Send + Sync + Any {
     fn id(&self) -> Option<ActorId>;
 
+    /// Decode and enqueue a remote message and its continuation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tag is unknown, the payload cannot be decoded,
+    /// or the actor's mailbox is no longer available.
     #[cfg(feature = "remote")]
     fn send_tagged_bytes(
         &self,
@@ -85,9 +91,20 @@ pub trait AnyActorRef: Debug + Send + Sync + Any {
 
     fn as_any(&self) -> Option<Box<dyn Any>>;
 
+    /// Serialize the actor reference for remote lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if encoding fails or a weak reference no longer resolves.
     #[cfg(feature = "remote")]
     fn serialize(&self) -> Result<Vec<u8>, BindingError>;
 
+    /// Start serving requests for this actor on the supplied streams.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BindingError::NotFound`] if a weak reference no longer resolves.
+    /// Stream failures after the task starts are handled by the task.
     #[cfg(feature = "remote")]
     fn spawn_export_task(
         &self,
@@ -96,6 +113,12 @@ pub trait AnyActorRef: Debug + Send + Sync + Any {
         reply_stream: SendStream,
     ) -> Result<(), BindingError>;
 
+    /// Send serialized actor updates on the supplied stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MonitorError::SigSendError`] if the monitor signal cannot be
+    /// delivered or a weak reference no longer resolves.
     #[cfg(all(feature = "remote", feature = "monitor"))]
     fn monitor_as_bytes(
         &self,
@@ -378,6 +401,10 @@ where
     }
 
     /// Enqueue a message enum value and its raw continuation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the undelivered message and continuation if the mailbox is closed.
     pub fn send_raw(
         &self,
         msg: A::Msg,
@@ -394,6 +421,16 @@ where
         self.0.is_closed()
     }
 
+    /// Subscribe to updates from this local or imported actor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a local subscription cannot be registered or the
+    /// remote subscription fails to start.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the local peer has not been initialized.
     #[cfg(all(feature = "monitor", feature = "remote"))]
     pub async fn monitor(&self, tx: UpdateTx<A>) -> Result<(), RemoteError> {
         match LocalPeer::import_public_key(&self.id()) {
@@ -402,16 +439,41 @@ where
         }
     }
 
+    /// Subscribe to updates from this actor in the local runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the actor is not registered or its signal channel is closed.
     #[cfg(feature = "monitor")]
     pub fn monitor_local(&self, tx: UpdateTx<A>) -> Result<(), MonitorError> {
         monitor_local_id(self.id(), tx)
     }
 
+    /// Subscribe to updates from this actor on the peer identified by `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the peer rejects the subscription, the handshake
+    /// times out, or a network or codec error prevents the subscription.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the local peer has not been initialized.
     #[cfg(all(feature = "monitor", feature = "remote"))]
     pub async fn monitor_remote(&self, key: PublicKey, tx: UpdateTx<A>) -> Result<(), RemoteError> {
         monitor_remote_id(self.id(), key, tx).await
     }
 
+    /// Resolve a local actor name or UUID, or an `iroh://` actor address.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid address or identifier, a missing or
+    /// mismatched binding, or a failed remote exchange.
+    ///
+    /// # Panics
+    ///
+    /// Panics if resolving a remote address before the local peer is initialized.
     #[cfg(feature = "remote")]
     pub async fn lookup(target: impl AsRef<str>) -> Result<Self, RemoteError> {
         let target = target.as_ref();
@@ -426,6 +488,17 @@ where
         }
     }
 
+    /// Look up an actor name or UUID on the peer identified by `key`.
+    ///
+    /// # Errors
+    ///
+    /// The outer result reports identifier parsing, transport, timeout, and
+    /// codec failures. The inner result reports binding or reference-resolution
+    /// failures, such as an unknown actor or a type mismatch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the local peer has not been initialized.
     #[cfg(feature = "remote")]
     pub async fn lookup_remote(
         ident: impl AsRef<str>,
@@ -436,6 +509,12 @@ where
         Self::lookup_remote_impl(ident, key).await
     }
 
+    /// Look up an actor by bound name or UUID in the local runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the identifier is invalid, the binding is absent or
+    /// expired, or the bound actor has a different type.
     pub fn lookup_local(ident: impl AsRef<str>) -> Result<Self, BindingError> {
         let ident = parse_ident(ident.as_ref())?;
 
@@ -554,7 +633,7 @@ impl<A: Actor + Any> AnyActorRef for ActorRef<A> {
         compat::spawn({
             let actor = self.clone();
 
-            PEER.scope(peer.clone(), async move {
+            ScopedPeer.scope(peer.clone(), async move {
                 trace!(actor = % actor, "listening exported",);
                 let mut buf = Vec::new();
 
@@ -663,7 +742,7 @@ impl<A: Actor + Any> AnyActorRef for ActorRef<A> {
         let (tx, rx) = unbounded_anonymous::<Update<A>>();
 
         if STATIC_MAX_LEVEL < tracing::Level::WARN {
-            compat::spawn(PEER.scope(peer, async move {
+            compat::spawn(ScopedPeer.scope(peer, async move {
                 loop {
                     let Some(update) = rx.recv().await else {
                         return;
@@ -681,7 +760,7 @@ impl<A: Actor + Any> AnyActorRef for ActorRef<A> {
         } else {
             let (remote, actor) = (format!("{peer}"), format!("{self}"));
 
-            compat::spawn(PEER.scope(peer, async move {
+            compat::spawn(ScopedPeer.scope(peer, async move {
                 trace!(% actor, % remote, "remote monitoring local",);
 
                 loop {
@@ -924,6 +1003,11 @@ where
         }
     }
 
+    /// Enqueue the request without waiting for a handler result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the undelivered message and continuation if the mailbox is closed.
     pub fn forget(self) -> Result<(), SendError<(A::Msg, Continuation)>> {
         self.target.send_raw(self.msg.into(), Continuation::Nil)
     }
@@ -983,6 +1067,12 @@ where
         }
     }
 
+    /// Enqueue the request with its forwarding chain without waiting for a reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns the undelivered message and continuation if the initial actor's
+    /// mailbox is closed. Errors in later hops are not returned here.
     pub fn forget(self) -> Result<(), SendError<(A::Msg, Continuation)>> {
         let chain = self.chain.build(Vec::new());
 
@@ -1059,7 +1149,8 @@ where
                     };
 
                     let (peer, bytes) = reply_rx.await?;
-                    let res = PEER.sync_scope(peer, || postcard::from_bytes::<Out>(&bytes))?;
+                    let res =
+                        ScopedPeer.sync_scope(peer, || postcard::from_bytes::<Out>(&bytes))?;
 
                     Ok(res)
                 }

@@ -39,7 +39,7 @@ use crate::{
 };
 
 compat_task_local! {
-    pub (crate) static PEER : Peer;
+    pub (crate) static ScopedPeer : Peer;
 }
 
 pub(crate) static LOCAL_PEER: OnceLock<LocalPeer> = OnceLock::new();
@@ -287,7 +287,7 @@ async fn run_import<A: Actor>(
                 }
 
                 let tx_aw = chain.remove(0);
-                let entries = PEER
+                let entries = ScopedPeer
                     .scope(peer_ref.clone(), Continuation::walk_routers(chain))
                     .await;
                 let (bin_reply_tx, bin_reply_rx) = oneshot::channel();
@@ -308,7 +308,7 @@ async fn run_import<A: Actor>(
                 if chain.is_empty() {
                     (ContinuationDto::Nil, None)
                 } else {
-                    let entries = PEER
+                    let entries = ScopedPeer
                         .scope(peer_ref.clone(), Continuation::walk_routers(chain))
                         .await;
 
@@ -495,7 +495,7 @@ impl Peer {
         compat::spawn({
             let this = self.clone();
 
-            PEER.scope(this, async move {
+            ScopedPeer.scope(this, async move {
                 let mut buf = Vec::new();
 
                 loop {
@@ -504,7 +504,7 @@ impl Peer {
                     if let Err(err) = recv_half.recv_frame_into(&mut buf).await {
                         break warn!(
                             actor = format_args!("{}({})", type_name::< A > (), Hex(&ident)),
-                            host = % PEER.get(), err = %err, "failed to receive update frame"
+                            host = % ScopedPeer.get(), err = %err, "failed to receive update frame"
                         );
                     }
 
@@ -512,7 +512,7 @@ impl Peer {
                         Err(err) => {
                             error!(
                                 actor = format_args!("{}({})", type_name::< A > (),
-                                Hex(&ident)), host = % PEER.get(), err = %err,
+                                Hex(&ident)), host = % ScopedPeer.get(), err = %err,
                                 "failed to deserialize update frame"
                             );
 
@@ -524,7 +524,7 @@ impl Peer {
                     if tx.send(update).is_err() {
                         break warn!(
                             actor = format_args!("{}({})", type_name::< A > (), Hex(&ident)),
-                            host = % PEER.get(), "stopped monitoring: update channel closed"
+                            host = % ScopedPeer.get(), "stopped monitoring: update channel closed"
                         );
                     }
                 }
@@ -571,7 +571,7 @@ impl Peer {
         let dto: ActorRefDto =
             postcard::from_bytes(&bytes).map_err(RemoteError::DeserializeError)?;
 
-        Ok(PEER.sync_scope(peer, || dto.try_into()))
+        Ok(ScopedPeer.sync_scope(peer, || dto.try_into()))
     }
 
     fn run(self) {
@@ -784,7 +784,7 @@ impl Peer {
     ) {
         let resp = match RootContext::lookup_any_local_impl(actor_ty, &ident) {
             Err(err) => Err(err),
-            Ok(actor) => PEER.sync_scope(peer.clone(), || actor.serialize()),
+            Ok(actor) => ScopedPeer.sync_scope(peer.clone(), || actor.serialize()),
         };
 
         let bytes = match postcard::to_stdvec(&resp) {
@@ -840,7 +840,7 @@ impl Peer {
         };
 
         let cont = k_dto.into_continuation(&peer, final_tx);
-        let result = PEER.sync_scope(peer, || actor.send_tagged_bytes(tag, msg_buf, cont));
+        let result = ScopedPeer.sync_scope(peer, || actor.send_tagged_bytes(tag, msg_buf, cont));
 
         if let Err(err) = result {
             return warn!(err = %err, "failed to dispatch to actor");
@@ -860,7 +860,7 @@ impl Peer {
         compat::spawn({
             let this = self.clone();
 
-            PEER.scope(self.clone(), async move {
+            ScopedPeer.scope(self.clone(), async move {
                 let Some((mut send, mut recv, first)) =
                     init_import::<A>(&this, actor_id, &msg_rx).await
                 else {
@@ -883,6 +883,13 @@ impl Display for Peer {
 }
 
 impl LocalPeer {
+    /// Install the process-wide local peer and start accepting connections.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the local peer is already initialized, or on native targets
+    /// if called outside a Tokio runtime. The background task panics if it
+    /// tries to set a replacement for the same connection twice.
     pub fn init(endpoint: Endpoint) {
         let this = Self(Arc::new(LocalPeerInner::new(Network::new(endpoint))));
 

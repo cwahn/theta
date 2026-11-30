@@ -21,7 +21,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+use std::{future::Future, panic::UnwindSafe};
 
+use futures::future::lazy;
 use serde::{Deserialize, Serialize};
 use theta::prelude::*;
 use theta_macros::actor;
@@ -50,8 +52,14 @@ struct ExitCodeTracker {
 
 impl ActorArgs for ExitCodeTracker {
     type Actor = Self;
-    async fn initialize(_ctx: Context<Self>, args: &Self) -> Self {
-        args.clone()
+    fn initialize(
+        ctx: Context<Self>,
+        args: &Self,
+    ) -> impl Future<Output = Self> + Send + UnwindSafe {
+        lazy(move |_| {
+            let _ctx = ctx;
+            args.clone()
+        })
     }
 }
 
@@ -66,11 +74,11 @@ impl Actor for ExitCodeTracker {
         };
     };
 
-    async fn on_exit(&mut self, code: ExitCode) {
-        match code {
+    fn on_exit(&mut self, code: ExitCode) -> impl Future<Output = ()> + Send {
+        lazy(move |_| match code {
             ExitCode::Terminated => self.was_terminated.store(true, Ordering::SeqCst),
             ExitCode::Dropped => self.was_dropped.store(true, Ordering::SeqCst),
-        }
+        })
     }
 }
 
@@ -79,8 +87,14 @@ struct SimpleActor;
 
 impl ActorArgs for SimpleActor {
     type Actor = Self;
-    async fn initialize(_ctx: Context<Self>, args: &Self) -> Self {
-        args.clone()
+    fn initialize(
+        ctx: Context<Self>,
+        args: &Self,
+    ) -> impl Future<Output = Self> + Send + UnwindSafe {
+        lazy(move |_| {
+            let _ctx = ctx;
+            args.clone()
+        })
     }
 }
 
@@ -99,8 +113,14 @@ struct TimeoutActor;
 
 impl ActorArgs for TimeoutActor {
     type Actor = Self;
-    async fn initialize(_ctx: Context<Self>, args: &Self) -> Self {
-        args.clone()
+    fn initialize(
+        ctx: Context<Self>,
+        args: &Self,
+    ) -> impl Future<Output = Self> + Send + UnwindSafe {
+        lazy(move |_| {
+            let _ctx = ctx;
+            args.clone()
+        })
     }
 }
 
@@ -121,8 +141,14 @@ struct NonStringPanicActor {
 
 impl ActorArgs for NonStringPanicActor {
     type Actor = Self;
-    async fn initialize(_ctx: Context<Self>, args: &Self) -> Self {
-        args.clone()
+    fn initialize(
+        ctx: Context<Self>,
+        args: &Self,
+    ) -> impl Future<Output = Self> + Send + UnwindSafe {
+        lazy(move |_| {
+            let _ctx = ctx;
+            args.clone()
+        })
     }
 }
 
@@ -137,8 +163,8 @@ impl Actor for NonStringPanicActor {
         };
     };
 
-    async fn on_exit(&mut self, _code: ExitCode) {
-        self.exited.store(true, Ordering::SeqCst);
+    fn on_exit(&mut self, _code: ExitCode) -> impl Future<Output = ()> + Send {
+        lazy(|_| self.exited.store(true, Ordering::SeqCst))
     }
 }
 
@@ -147,9 +173,14 @@ struct ParentActor;
 
 impl ActorArgs for ParentActor {
     type Actor = Self;
-    async fn initialize(ctx: Context<Self>, args: &Self) -> Self {
-        let _child = ctx.spawn(SimpleActor);
-        args.clone()
+    fn initialize(
+        ctx: Context<Self>,
+        args: &Self,
+    ) -> impl Future<Output = Self> + Send + UnwindSafe {
+        lazy(move |_| {
+            let _child = ctx.spawn(SimpleActor);
+            args.clone()
+        })
     }
 }
 
@@ -280,8 +311,14 @@ pub struct ParentOfFailChild {
 
 impl ActorArgs for ParentOfFailChild {
     type Actor = Self;
-    async fn initialize(_ctx: Context<Self>, args: &Self) -> Self {
-        args.clone()
+    fn initialize(
+        ctx: Context<Self>,
+        args: &Self,
+    ) -> impl Future<Output = Self> + Send + UnwindSafe {
+        lazy(move |_| {
+            let _ctx = ctx;
+            args.clone()
+        })
     }
 }
 
@@ -309,8 +346,14 @@ pub struct FailingChild;
 
 impl ActorArgs for FailingChild {
     type Actor = Self;
-    async fn initialize(_ctx: Context<Self>, _args: &Self) -> Self {
-        panic!("intentional init failure");
+    fn initialize(
+        ctx: Context<Self>,
+        _args: &Self,
+    ) -> impl Future<Output = Self> + Send + UnwindSafe {
+        lazy(move |_| {
+            let _ctx = ctx;
+            panic!("intentional init failure");
+        })
     }
 }
 
@@ -324,8 +367,14 @@ pub struct SlowExitActor {
 
 impl ActorArgs for SlowExitActor {
     type Actor = Self;
-    async fn initialize(_ctx: Context<Self>, args: &Self) -> Self {
-        args.clone()
+    fn initialize(
+        ctx: Context<Self>,
+        args: &Self,
+    ) -> impl Future<Output = Self> + Send + UnwindSafe {
+        lazy(move |_| {
+            let _ctx = ctx;
+            args.clone()
+        })
     }
 }
 
@@ -351,8 +400,14 @@ pub struct DropTracker {
 
 impl ActorArgs for DropTracker {
     type Actor = Self;
-    async fn initialize(_ctx: Context<Self>, args: &Self) -> Self {
-        args.clone()
+    fn initialize(
+        ctx: Context<Self>,
+        args: &Self,
+    ) -> impl Future<Output = Self> + Send + UnwindSafe {
+        lazy(move |_| {
+            let _ctx = ctx;
+            args.clone()
+        })
     }
 }
 
@@ -365,8 +420,8 @@ impl Actor for DropTracker {
         async |Noop3: Noop3| {};
     };
 
-    async fn on_exit(&mut self, _code: ExitCode) {
-        self.flag.store(true, Ordering::SeqCst);
+    fn on_exit(&mut self, _code: ExitCode) -> impl Future<Output = ()> + Send {
+        lazy(|_| self.flag.store(true, Ordering::SeqCst))
     }
 }
 

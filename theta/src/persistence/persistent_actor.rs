@@ -1,5 +1,6 @@
 use std::{any::type_name, fmt::Debug, future::Future};
 
+use futures::future::lazy;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -13,9 +14,17 @@ use crate::{
 /// Read and write actor snapshots through a storage backend.
 pub trait PersistentStorage: Send + Sync {
     /// Try to read a snapshot for the given actor ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if the snapshot is absent or cannot be read.
     fn try_read(&self, id: ActorId) -> impl Future<Output = Result<Vec<u8>, anyhow::Error>> + Send;
 
     /// Try to write a snapshot for the given actor ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if the snapshot cannot be stored.
     fn try_write(
         &self,
         id: ActorId,
@@ -88,13 +97,8 @@ pub trait PersistentActor: Actor {
 
 /// Extension trait for spawning persistent actors.
 pub trait PersistentSpawnExt {
-    /// Spawn an actor with persistence support.
-    ///
-    /// # Recovery
-    ///
-    /// 1. Try to load an existing snapshot from storage
-    /// 2. If found, use it to restore the actor state
-    /// 3. If not found, initialize the actor with the provided arguments
+    /// Spawn a persistent actor from the supplied arguments without reading storage.
+    /// Use [`Self::respawn`] or [`Self::respawn_or`] to restore a snapshot.
     ///
     /// # Warnings
     ///
@@ -105,7 +109,17 @@ pub trait PersistentSpawnExt {
     ///
     /// * `storage` - The storage backend to use for persistence
     /// * `actor_id` - Unique ID for this actor instance (used as storage key)
-    /// * `args` - Initialization arguments (used if no snapshot exists)
+    /// * `args` - Initialization arguments
+    ///
+    /// # Errors
+    ///
+    /// Implementations may report a persistence failure. The built-in contexts
+    /// do not access storage or return an error in this operation.
+    ///
+    /// # Panics
+    ///
+    /// The built-in contexts panic on a poisoned child-handle lock or if no
+    /// Tokio runtime is active on native targets.
     fn spawn_persistent<S, Args>(
         &self,
         storage: &S,
@@ -119,6 +133,11 @@ pub trait PersistentSpawnExt {
 
     /// - Spawn at most one actor with this ID; duplicates may fail later.
     /// - In `ActorArgs::initialize`, call the context's `save_snapshot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if storage cannot read the snapshot or the saved bytes
+    /// cannot be decoded as the actor's snapshot type.
     fn respawn<S, B>(
         &self,
         storage: &S,
@@ -131,6 +150,11 @@ pub trait PersistentSpawnExt {
 
     /// - Spawn at most one actor with this ID; duplicates may fail later.
     /// - In `ActorArgs::initialize`, call the context's `save_snapshot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from spawning the actor. The built-in contexts use
+    /// the default arguments instead of returning snapshot read or decode errors.
     fn respawn_or<S, Args>(
         &self,
         storage: &S,
@@ -151,6 +175,10 @@ where
     A: Actor + PersistentActor,
 {
     /// Save state for an actor with a known ID to avoid orphaned snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the snapshot cannot be serialized or written to storage.
     fn save_snapshot<S: PersistentStorage>(
         &self,
         storage: &S,
@@ -173,22 +201,23 @@ impl<A> PersistentSpawnExt for Context<A>
 where
     A: Actor,
 {
-    async fn spawn_persistent<S, Args>(
+    fn spawn_persistent<S, Args>(
         &self,
         _storage: &S,
         actor_id: ActorId,
         args: Args,
-    ) -> Result<ActorRef<Args::Actor>, PersistenceError>
+    ) -> impl Future<Output = Result<ActorRef<Args::Actor>, PersistenceError>> + Send
     where
         S: PersistentStorage,
         Args: ActorArgs,
         <Args as ActorArgs>::Actor: PersistentActor,
     {
-        let (hdl, actor) = spawn_with_id_impl(actor_id, &self.this_hdl, args);
-
-        self.child_hdls.lock().unwrap().push(hdl.downgrade());
-
-        Ok(actor)
+        // Like an async fn, do not spawn or register the actor until first poll.
+        lazy(move |_| {
+            let (hdl, actor) = spawn_with_id_impl(actor_id, &self.this_hdl, args);
+            self.child_hdls.lock().unwrap().push(hdl.downgrade());
+            Ok(actor)
+        })
     }
 
     async fn respawn<S, B>(
@@ -255,22 +284,22 @@ where
 }
 
 impl PersistentSpawnExt for RootContext {
-    async fn spawn_persistent<S, Args>(
+    fn spawn_persistent<S, Args>(
         &self,
         _storage: &S,
         actor_id: ActorId,
         args: Args,
-    ) -> Result<ActorRef<Args::Actor>, PersistenceError>
+    ) -> impl Future<Output = Result<ActorRef<Args::Actor>, PersistenceError>> + Send
     where
         S: PersistentStorage,
         Args: ActorArgs,
         <Args as ActorArgs>::Actor: PersistentActor,
     {
-        let (hdl, actor) = spawn_with_id_impl(actor_id, &self.this_hdl, args);
-
-        self.child_hdls.lock().unwrap().push(hdl.downgrade());
-
-        Ok(actor)
+        lazy(move |_| {
+            let (hdl, actor) = spawn_with_id_impl(actor_id, &self.this_hdl, args);
+            self.child_hdls.lock().unwrap().push(hdl.downgrade());
+            Ok(actor)
+        })
     }
 
     async fn respawn<S, B>(

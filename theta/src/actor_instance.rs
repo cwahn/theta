@@ -428,7 +428,7 @@ where
                     }
                 }
                 sig => {
-                    error!(actor = % self, sig = ? sig, "received unexpected signal while dropping")
+                    error!(actor = % self, sig = ? sig, "received unexpected signal while dropping");
                 }
             }
         }

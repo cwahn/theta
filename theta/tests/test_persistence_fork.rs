@@ -21,6 +21,27 @@ fn storage() -> (tempfile::TempDir, ProjectDirStorage) {
     (tmp, ProjectDirStorage::new(root))
 }
 
+#[test]
+fn root_persistent_spawn_waits_for_first_poll() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let root = runtime.block_on(async { RootContext::init_local() });
+    let (_tmp, storage) = storage();
+    let id = Uuid::new_v4();
+
+    // Construct outside a runtime. An eager spawn would panic here.
+    let spawn = root.spawn_persistent(&storage, id, Counter { value: 7 });
+
+    runtime.block_on(async {
+        let actor = spawn.await.expect("spawn actor");
+        assert_eq!(actor.id(), id);
+        let value = actor.send(Get).timeout_secs(2).await.expect("actor reply");
+        assert_eq!(value, 7);
+    });
+}
+
 #[tokio::test]
 async fn project_dir_storage_creates_parent_on_write() {
     let (_tmp, storage) = storage();

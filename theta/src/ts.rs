@@ -2,7 +2,7 @@
 use wasm_bindgen::{JsError, JsValue};
 
 #[cfg(feature = "remote")]
-use crate::remote::peer::PEER;
+use crate::remote::peer::ScopedPeer;
 use crate::{actor::Actor, prelude::ActorRef};
 
 /// Associates an actor with its generated wasm-bindgen wrapper.
@@ -36,12 +36,17 @@ pub trait TsActorRef<A: TsActor>: Sized + Into<JsValue> {
 /// Returns `JsError` if the value cannot be serialized to `JsValue`.
 #[cfg(feature = "remote")]
 pub fn to_js_value<T: serde::Serialize>(val: &T) -> Result<JsValue, JsError> {
-    PEER.clear_scope(|| {
+    ScopedPeer.clear_scope(|| {
         serde_wasm_bindgen::to_value(val)
             .map_err(|e| JsError::new(&format!("Serialize failed: {e}")))
     })
 }
 
+/// Serialize a value to `JsValue` for the WASM↔JS boundary.
+///
+/// # Errors
+///
+/// Returns `JsError` if serialization fails.
 #[cfg(not(feature = "remote"))]
 pub fn to_js_value<T: serde::Serialize>(val: &T) -> Result<JsValue, JsError> {
     serde_wasm_bindgen::to_value(val).map_err(|e| JsError::new(&format!("Serialize failed: {e}")))
@@ -58,12 +63,17 @@ pub fn to_js_value<T: serde::Serialize>(val: &T) -> Result<JsValue, JsError> {
 /// Returns `JsError` if the value cannot be deserialized from `JsValue`.
 #[cfg(feature = "remote")]
 pub fn from_js_value<T: for<'de> serde::Deserialize<'de>>(val: JsValue) -> Result<T, JsError> {
-    PEER.clear_scope(|| {
+    ScopedPeer.clear_scope(|| {
         serde_wasm_bindgen::from_value(val)
             .map_err(|e| JsError::new(&format!("Deserialize failed: {e}")))
     })
 }
 
+/// Deserialize a `JsValue` into a Rust value.
+///
+/// # Errors
+///
+/// Returns `JsError` if the value cannot be deserialized as `T`.
 #[cfg(not(feature = "remote"))]
 pub fn from_js_value<T: for<'de> serde::Deserialize<'de>>(val: JsValue) -> Result<T, JsError> {
     serde_wasm_bindgen::from_value(val)

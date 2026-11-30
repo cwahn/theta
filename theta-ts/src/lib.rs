@@ -71,7 +71,13 @@ pub fn init_theta_local() {
 ///
 /// # Errors
 ///
-/// Returns `JsError` if the endpoint cannot bind or was already initialized.
+/// Returns `JsError` if the endpoint cannot bind or the bridge was already
+/// initialized through its local-only initializer.
+///
+/// # Panics
+///
+/// Panics if a local peer has already been installed, including after a
+/// previous successful call to this function.
 #[cfg(feature = "remote")]
 #[wasm_bindgen(js_name = "initThetaRemote")]
 pub async fn init_theta_remote() -> Result<String, JsError> {
@@ -90,11 +96,15 @@ pub async fn init_theta_remote() -> Result<String, JsError> {
     Ok(pub_key)
 }
 
-/// Get the public key of this peer. Only available after `initThetaRemote`.
+/// Get the public key of the initialized peer.
 ///
 /// # Errors
 ///
 /// Returns `JsError` if the runtime has not been initialized.
+///
+/// # Panics
+///
+/// Panics if the bridge was initialized locally and no remote peer is installed.
 #[cfg(feature = "remote")]
 #[wasm_bindgen(js_name = "publicKey")]
 pub fn public_key() -> Result<String, JsError> {
