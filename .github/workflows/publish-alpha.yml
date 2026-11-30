@@ -86,6 +86,9 @@ jobs:
     name: Publish npm Packages
     needs: check-ci
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC)
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -97,6 +100,8 @@ jobs:
           registry-url: https://registry.npmjs.org
           cache: pnpm
           cache-dependency-path: theta-ts/pnpm-lock.yaml
+      - name: Use npm with trusted publishing support
+        run: npm install -g npm@^11.5.1
 
       - run: pnpm install --frozen-lockfile
         working-directory: theta-ts
@@ -108,16 +113,12 @@ jobs:
           npm publish --tag alpha --access public 2>&1 | tee /tmp/out.txt \
             || grep -q "previously published" /tmp/out.txt
         working-directory: theta-ts/ts/theta-ts
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish vite-plugin-theta
         run: |
           npm publish --tag alpha --access public 2>&1 | tee /tmp/out.txt \
             || grep -q "previously published" /tmp/out.txt
         working-directory: theta-ts/ts/vite-plugin-theta
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   release:
     name: Create GitHub Release
